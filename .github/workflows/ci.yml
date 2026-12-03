@@ -68,7 +68,8 @@ jobs:
       - name: Run Docker container smoke test
         shell: bash
         run: |
-          set -euo pipefail
+          set +e
+          bash -eo pipefail <<'SMOKE' > smoke_output.log 2>&1
           TMP_ROOT="$(mktemp -d)"
           mkdir -p "${TMP_ROOT}/config" "${TMP_ROOT}/media/Show" "${TMP_ROOT}/output"
           chmod 777 "${TMP_ROOT}/config" "${TMP_ROOT}/media" "${TMP_ROOT}/media/Show" "${TMP_ROOT}/output"
@@ -76,6 +77,7 @@ jobs:
           cleanup() {
             rc=$?
             if [ "$rc" -ne 0 ]; then
+              echo "=== CONTAINER LOGS ==="
               docker logs mkv-hub-ci || true
             fi
             docker rm -f mkv-hub-ci >/dev/null 2>&1 || true
@@ -198,3 +200,17 @@ jobs:
           assert "video" in track_types and "subtitles" in track_types, probe
           print("Docker smoke passed:", out_path, track_types)
           PY
+          SMOKE
+          rc=$?
+          cat smoke_output.log
+          if [ "$rc" -ne 0 ]; then
+            python3 -c '
+          import pathlib
+          txt = pathlib.Path("smoke_output.log").read_text(encoding="utf-8", errors="replace")
+          tail = txt[-3500:].replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+          print(f"::error title=Docker smoke failure::{tail}")
+          '
+            rm -f smoke_output.log
+            exit "$rc"
+          fi
+          rm -f smoke_output.log
