@@ -1,0 +1,252 @@
+"""Tests for recursive source scanning, .idx+.sub binding, and two-stage episode matching."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+
+_SRC_DIR = str(Path(__file__).resolve().parents[2] / "src")
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+from mkv_hub.contracts import SubtitleEnginePort
+from mkv_hub.sub_engine import SubtitleEngine
+
+
+def _minimal_ttf(family_name: str) -> bytes:
+    raw_str = family_name.encode("utf-16-be")
+    rec = struct.pack(">HHHHHH", 3, 1, 0x0409, 1, len(raw_str), 0)
+    name_tbl = struct.pack(">HHH", 0, 1, 18) + rec + raw_str
+    header = b"\x00\x01\x00\x00" + struct.pack(">HHHH", 1, 16, 0, 0)
+    tdir = struct.pack(">4sIII", b"name", 0, 28, len(name_tbl))
+    return header + tdir + name_tbl
+
+
+class ScannerAndMatcherTest(unittest.TestCase):
+    def test_protocol_conformance(self) -> None:
+        engine = SubtitleEngine()
+        self.assertIsInstance(engine, SubtitleEnginePort)
+
+    def test_scan_idx_companion_and_neighbor_fonts(self) -> None:
+        engine = SubtitleEngine()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Show"
+            subs_dir = root / "Subs"
+            fonts_dir = root / "Fonts"
+            subs_dir.mkdir(parents=True)
+            fonts_dir.mkdir(parents=True)
+
+            vid = root / "[VCB-Studio] Frieren [01][1080p].mkv"
+            vid.write_bytes(b"")
+
+            idx_ok = subs_dir / "Frieren [01].idx"
+            idx_ok.write_text("id: zh, index: 0\n", encoding="utf-8")
+            sub_ok = subs_dir / "Frieren [01].SUB"
+            sub_ok.write_bytes(b"\x00\x01")
+
+            idx_missing = subs_dir / "Frieren [02].idx"
+            idx_missing.write_text("id: en, index: 0\n", encoding="utf-8")
+
+            font_file = fonts_dir / "f1.ttf"
+            font_file.write_bytes(_minimal_ttf("Frieren Font"))
+
+            # Pass only Subs/ and video file; neighbor Fonts/ one level up should be discovered
+            inv = engine.scan_sources([str(vid), str(subs_dir)])
+            self.assertEqual(len(inv.videos), 1)
+            # .sub must NOT be scanned as standalone subtitle
+            self.assertEqual(len(inv.subtitles), 2)
+            by_name = {s.filename: s for s in inv.subtitles}
+            self.assertFalse(by_name["Frieren [01].idx"].companion_missing)
+            self.assertEqual(by_name["Frieren [01].idx"].companion_path, str(sub_ok.resolve()))
+            self.assertTrue(by_name["Frieren [02].idx"].companion_missing)
+            self.assertIsNone(by_name["Frieren [02].idx"].companion_path)
+
+            self.assertEqual(len(inv.fonts), 1)
+            self.assertEqual(inv.fonts[0].family_names, ["Frieren Font"])
+
+            # Re-scan yields identical deterministic IDs
+            inv2 = engine.scan_sources([str(vid), str(subs_dir)])
+            self.assertEqual(inv.videos[0].id, inv2.videos[0].id)
+
+    def test_cross_format_season_and_kind_isolation(self) -> None:
+        engine = SubtitleEngine()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Frieren"
+            root.mkdir()
+
+            v_s1 = root / "Frieren S01E02 [1080p].mkv"
+            v_s2 = root / "Frieren S02E02 [1080p].mkv"
+            v_ova = root / "Frieren OVA02 [1080p].mkv"
+            v_ncop = root / "Frieren NCOP1 [1080p].mkv"
+            for v in (v_s1, v_s2, v_ova, v_ncop):
+                v.write_bytes(b"")
+
+            # Subtitle with no explicit season: matches S01? Wait: if BOTH S01E02 and S02E02 exist,
+            # [02] can match both -> ambiguous! Let's test S01E02 alone vs S02E02 first,
+            # AND test explicit S01 vs S02.
+            s_s1 = root / "Frieren 第02话.cht.ass"
+            s_s1.write_text(
+                "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+                "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,這真的是太好了！\n",
+                encoding="utf-8",
+            )
+            s_s2_only = root / "Frieren S02E02.chs.ass"
+            s_s2_only.write_text(
+                "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+                "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,这真的是太好了！\n",
+                encoding="utf-8",
+            )
+
+            s_ova = root / "Frieren OVA02.chs.ass"
+            s_ova.write_text(s_s2_only.read_text(encoding="utf-8"), encoding="utf-8")
+
+            s_ncop = root / "Frieren NCOP1.ja.ass"
+            s_ncop.write_text(
+                "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+                "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,おはようございます。\n",
+                encoding="utf-8",
+            )
+
+            s_orphan = root / "Completely Unrelated Show [99].ass"
+            s_orphan.write_text(s_s2_only.read_text(encoding="utf-8"), encoding="utf-8")
+
+            inv = engine.scan_sources([str(root)])
+            report = engine.match_episodes(inv)
+
+            all_bindings = [
+                b
+                for g in report.groups
+                for blist in g.bindings_by_video.values()
+                for b in blist
+            ]
+            sub_id_by_name = {s.filename: s.id for s in inv.subtitles}
+            vid_id_by_name = {v.filename: v.id for v in inv.videos}
+            binding_by_sub = {b.subtitle_id: b for b in all_bindings}
+
+            # S02E02 sub MUST NOT match S01E02 video (season constraint), must bind cleanly to S02E02
+            b_s2 = binding_by_sub[sub_id_by_name["Frieren S02E02.chs.ass"]]
+            self.assertEqual(b_s2.status, "confirmed")
+            self.assertEqual(b_s2.video_id, vid_id_by_name["Frieren S02E02 [1080p].mkv"])
+            # Ensure S01E02 is not even in candidates for S02E02 sub
+            self.assertNotIn(
+                vid_id_by_name["Frieren S01E02 [1080p].mkv"],
+                [c.video_id for c in b_s2.candidates],
+            )
+
+            # Un-seasoned 第02话 sub matches both S01E02 and S02E02 -> ambiguous with 2 candidates
+            b_ep2 = binding_by_sub[sub_id_by_name["Frieren 第02话.cht.ass"]]
+            self.assertEqual(b_ep2.status, "ambiguous")
+            self.assertEqual(len(b_ep2.candidates), 2)
+
+            # OVA02 sub matches OVA02 video only (never episodes)
+            b_ova = binding_by_sub[sub_id_by_name["Frieren OVA02.chs.ass"]]
+            self.assertEqual(b_ova.status, "confirmed")
+            self.assertEqual(b_ova.video_id, vid_id_by_name["Frieren OVA02 [1080p].mkv"])
+
+            # NCOP1 sub matches NCOP1 video only
+            b_ncop = binding_by_sub[sub_id_by_name["Frieren NCOP1.ja.ass"]]
+            self.assertEqual(b_ncop.status, "confirmed")
+            self.assertEqual(b_ncop.video_id, vid_id_by_name["Frieren NCOP1 [1080p].mkv"])
+
+            # Unrelated [99] -> unassigned
+            self.assertEqual(len(report.unassigned_subtitles), 1)
+            self.assertEqual(
+                report.unassigned_subtitles[0].subtitle_id,
+                sub_id_by_name["Completely Unrelated Show [99].ass"],
+            )
+            self.assertEqual(report.unassigned_subtitles[0].status, "unmatched")
+
+    def test_multi_version_subtitles_and_stage2_fallback_cap(self) -> None:
+        engine = SubtitleEngine()
+        with tempfile.TemporaryDirectory() as tmp:
+            # Test A: Multi-version same-language subs -> 1 video
+            show_dir = Path(tmp) / "ShowA"
+            show_dir.mkdir()
+            (show_dir / "ShowA [02].mkv").write_bytes(b"")
+
+            ass_body = (
+                "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+                "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,这真的是太好了！\n"
+            )
+            (show_dir / "ShowA [02]v1.chs.ass").write_text(ass_body, encoding="utf-8")
+            (show_dir / "ShowA [02]v2.chs.ass").write_text(ass_body, encoding="utf-8")
+
+            # Test B: Single movie fallback + Stage 2 cap (no episode number on sub vs episode video)
+            movie_dir = Path(tmp) / "MovieB"
+            movie_dir.mkdir()
+            (movie_dir / "Your Name [The Movie][1080p].mkv").write_bytes(b"")
+            (movie_dir / "Your Name.chs.ass").write_text(ass_body, encoding="utf-8")
+
+            stage2_dir = Path(tmp) / "Stage2Show"
+            stage2_dir.mkdir()
+            (stage2_dir / "Violet Evergarden [01].mkv").write_bytes(b"")
+            (stage2_dir / "Violet Evergarden.chs.ass").write_text(ass_body, encoding="utf-8")
+
+            inv = engine.scan_sources([str(show_dir), str(movie_dir), str(stage2_dir)])
+            report = engine.match_episodes(inv)
+
+            groups_by_key = {g.group_key: g for g in report.groups}
+
+            # Verify multi-version v1/v2 on ShowA
+            grp_a = groups_by_key["showa"]
+            vid_a = grp_a.videos[0]
+            bindings_a = grp_a.bindings_by_video[vid_a.id]
+            self.assertEqual(len(bindings_a), 2)
+            sub_name_by_id = {s.id: s.filename for s in inv.subtitles}
+            by_sub_name = {sub_name_by_id[b.subtitle_id]: b for b in bindings_a}
+            self.assertEqual(by_sub_name["ShowA [02]v2.chs.ass"].status, "ambiguous")
+            self.assertTrue(by_sub_name["ShowA [02]v2.chs.ass"].recommended_enabled)
+            self.assertEqual(by_sub_name["ShowA [02]v1.chs.ass"].status, "ambiguous")
+            self.assertFalse(by_sub_name["ShowA [02]v1.chs.ass"].recommended_enabled)
+            self.assertEqual(grp_a.ambiguous_count, 2)
+            self.assertEqual(grp_a.matched_count, 1)
+
+            # Verify single movie directory high-confidence match
+            grp_m = groups_by_key["your name"]
+            b_movie = grp_m.bindings_by_video[grp_m.videos[0].id][0]
+            self.assertEqual(b_movie.status, "confirmed")
+            self.assertGreaterEqual(b_movie.score, 0.85)
+
+            # Verify Stage 2 fallback is capped <= 0.79 and stays ambiguous
+            grp_s2 = groups_by_key["violet evergarden"]
+            b_s2 = grp_s2.bindings_by_video[grp_s2.videos[0].id][0]
+            self.assertEqual(b_s2.status, "ambiguous")
+            self.assertLessEqual(b_s2.score, 0.79)
+
+    def test_cross_format_confirmed_and_missing_idx_companion_disabled(self) -> None:
+        engine = SubtitleEngine()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "ShowCross"
+            root.mkdir()
+            vid = root / "ShowCross S01E02 [1080p].mkv"
+            vid.write_bytes(b"")
+
+            ass_sub = root / "[VCB-Studio] ShowCross [02].scjp.ass"
+            ass_sub.write_text(
+                "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+                "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,我们走吧\\N行きましょう\n",
+                encoding="utf-8",
+            )
+            idx_missing = root / "ShowCross 第02话.idx"
+            idx_missing.write_text("id: en, index: 0\n", encoding="utf-8")
+
+            inv = engine.scan_sources([str(root)])
+            report = engine.match_episodes(inv)
+            self.assertEqual(len(report.groups), 1)
+            grp = report.groups[0]
+            bindings = grp.bindings_by_video[grp.videos[0].id]
+            by_sub = {Path(b.analysis.path).name: b for b in bindings}
+
+            self.assertEqual(by_sub["[VCB-Studio] ShowCross [02].scjp.ass"].status, "confirmed")
+            self.assertTrue(by_sub["[VCB-Studio] ShowCross [02].scjp.ass"].recommended_enabled)
+            self.assertEqual(by_sub["[VCB-Studio] ShowCross [02].scjp.ass"].analysis.language_label, "简日")
+
+            self.assertFalse(by_sub["ShowCross 第02话.idx"].recommended_enabled)
+            self.assertIn("companion_missing", by_sub["ShowCross 第02话.idx"].analysis.warnings)
+
+
+if __name__ == "__main__":
+    unittest.main()
