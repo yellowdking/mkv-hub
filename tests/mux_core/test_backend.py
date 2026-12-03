@@ -24,6 +24,7 @@ from mkv_hub.mux_core import (
     map_language_label,
     parse_mkvmerge_progress,
 )
+from mkv_hub.mux_core.backend import _select_ui_language
 
 
 def _sample_video(path: str) -> VideoAsset:
@@ -332,6 +333,79 @@ class BackendTest(unittest.TestCase):
         self.assertIn("--forced-display-flag", cmd)
         self.assertIn("0:yes", cmd)
         self.assertIn("0:no", cmd)
+
+    def test_select_ui_language_and_probe_command_compatibility(self) -> None:
+        self.assertIsNone(_select_ui_language("non-existent-mkvmerge"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "mkvmerge"
+            fake_bin.write_text("", encoding="utf-8")
+            video = root / "ep01.mkv"
+            video.write_bytes(b"stub")
+
+            cases = [
+                ("可用翻译:\n  en (English)\n  zh_CN (Chinese)\n", "en"),
+                ("Available translations:\n  de (German)\n  en_US (English)\n", "en_US"),
+                ("Available translations:\n  de (German)\n  zh_CN (Chinese)\n", None),
+            ]
+            for list_stdout, expected in cases:
+                _select_ui_language.cache_clear()
+                with mock.patch(
+                    "mkv_hub.mux_core.backend.subprocess.run",
+                    return_value=subprocess.CompletedProcess(
+                        args=[],
+                        returncode=0,
+                        stdout=list_stdout,
+                        stderr="",
+                    ),
+                ):
+                    self.assertEqual(_select_ui_language(str(fake_bin)), expected)
+
+            # Verify probe omits --ui-language when no en/en_US translation exists.
+            _select_ui_language.cache_clear()
+            plan = EpisodePlan(
+                video=_sample_video(str(video)),
+                output_dir=str(root),
+                output_filename="out.mkv",
+                output_path=str(root / "out.mkv"),
+            )
+            backend = MkvmergeBackend()
+            seen_cmds: list[list[str]] = []
+
+            def _fake_run(cmd, **kwargs):
+                seen_cmds.append(list(cmd))
+                if "--ui-language" in cmd and "list" in cmd:
+                    return subprocess.CompletedProcess(
+                        args=cmd,
+                        returncode=0,
+                        stdout="Available translations:\n  de (German)\n",
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    returncode=0,
+                    stdout=json.dumps({"container": {"type": "Matroska"}, "tracks": []}),
+                    stderr="",
+                )
+
+            with (
+                mock.patch.object(
+                    backend,
+                    "detect_tools",
+                    return_value=FakeMuxBackend().detect_tools().__class__(
+                        mkvmerge_available=True,
+                        mkvmerge_path=str(fake_bin),
+                        mkvmerge_version="mkvmerge v74.0.0",
+                    ),
+                ),
+                mock.patch("mkv_hub.mux_core.backend.subprocess.run", side_effect=_fake_run),
+            ):
+                backend.probe(str(video))
+                cmd_built = build_mkvmerge_command(plan, mkvmerge_bin=str(fake_bin))
+
+            self.assertEqual(seen_cmds[-1], [str(fake_bin), "-J", str(video)])
+            self.assertNotIn("--ui-language", cmd_built)
+            _select_ui_language.cache_clear()
 
     @unittest.skipUnless(
         detect_tools().mkvmerge_available,
