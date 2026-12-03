@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable
 from uuid import uuid4
@@ -77,6 +78,46 @@ def _resolve_executable(
             return fallback
 
     return ""
+
+
+_UNSET = object()
+
+
+@lru_cache(maxsize=16)
+def _select_ui_language(mkvmerge_path: str) -> str | None:
+    """Return supported English --ui-language code for mkvmerge, or None to use default."""
+    candidate = mkvmerge_path.strip()
+    if not candidate or not Path(candidate).is_file():
+        return None
+    try:
+        proc = subprocess.run(
+            [candidate, "--ui-language", "list"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+
+    output = proc.stdout or proc.stderr or ""
+    codes: set[str] = set()
+    for line in output.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.endswith((":", "：")):
+            continue
+        code = stripped.split(None, 1)[0]
+        if code:
+            codes.add(code)
+
+    for preferred in ("en", "en_US"):
+        if preferred in codes:
+            return preferred
+    return None
 
 
 def _read_mkvmerge_version(mkvmerge_path: str) -> str:
@@ -301,11 +342,18 @@ def build_mkvmerge_command(
     output_path: str | None = None,
     external_path_overrides: dict[str, str] | None = None,
     include_ui_language: bool = True,
+    ui_language: str | None | object = _UNSET,
 ) -> list[str]:
     """Construct an mkvmerge CLI argument vector for an EpisodePlan."""
     cmd: list[str] = [mkvmerge_bin]
     if include_ui_language:
-        cmd.extend(["--ui-language", "en"])
+        resolved_lang = (
+            _select_ui_language(mkvmerge_bin)
+            if ui_language is _UNSET
+            else ui_language
+        )
+        if isinstance(resolved_lang, str) and resolved_lang:
+            cmd.extend(["--ui-language", resolved_lang])
     cmd.extend(["--output", output_path or plan.output_path])
 
     embedded = [t for t in plan.tracks if t.source == "embedded"]
@@ -447,8 +495,14 @@ class MkvmergeBackend:
         if not status.mkvmerge_available or not status.mkvmerge_path:
             raise FileNotFoundError("缺少 mkvmerge")
 
+        probe_cmd = [status.mkvmerge_path]
+        ui_lang = _select_ui_language(status.mkvmerge_path)
+        if ui_lang:
+            probe_cmd.extend(["--ui-language", ui_lang])
+        probe_cmd.extend(["-J", video_path])
+
         proc = subprocess.run(
-            [status.mkvmerge_path, "--ui-language", "en", "-J", video_path],
+            probe_cmd,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -505,11 +559,13 @@ class MkvmergeBackend:
         try:
             with tempfile.TemporaryDirectory(prefix="mkv_hub_sub_") as tmp_dir:
                 ext_overrides, _ = _prepare_transcoded_externals(plan, Path(tmp_dir))
+                ui_lang = _select_ui_language(status.mkvmerge_path)
                 command = build_mkvmerge_command(
                     plan,
                     mkvmerge_bin=status.mkvmerge_path,
                     output_path=str(tmp_output),
                     external_path_overrides=ext_overrides,
+                    ui_language=ui_lang,
                 )
 
                 proc = subprocess.Popen(
