@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from difflib import SequenceMatcher
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 
 from mkv_hub.contracts import EpisodeKey, MediaKind
@@ -322,12 +322,20 @@ def parse_media_filename(filename: str, dir_path: str | None = None) -> tuple[st
     return clean_title, episode_key
 
 
+_DRIVE_PART_RE = re.compile(r"^[A-Za-z]:$")
+
+
+def _as_cross_platform_path(dir_path: str) -> PurePosixPath:
+    """Normalize both POSIX '/' and Windows '\\' separators into a PurePosixPath."""
+    return PurePosixPath(dir_path.replace("\\", "/"))
+
+
 def infer_title_from_dir(dir_path: str) -> str:
     """Infer a series title from the nearest non-generic directory name."""
-    p = Path(dir_path)
+    p = _as_cross_platform_path(dir_path)
     for candidate in (p, p.parent):
         name = candidate.name.strip()
-        if not name:
+        if not name or _DRIVE_PART_RE.match(name):
             continue
         if name.lower() in _GENERIC_DIR_NAMES:
             continue
@@ -353,10 +361,13 @@ def normalize_title_for_key(title: str) -> str:
 
 def build_video_group_key(clean_title: str, episode_key: EpisodeKey, dir_path: str) -> tuple[str, str]:
     """Return (group_key, group_name) for an EpisodeMatchGroup."""
-    display = clean_title or infer_title_from_dir(dir_path) or Path(dir_path).name or "默认分组"
+    leaf_name = _as_cross_platform_path(dir_path).name
+    if _DRIVE_PART_RE.match(leaf_name):
+        leaf_name = ""
+    display = clean_title or infer_title_from_dir(dir_path) or leaf_name or "默认分组"
     norm = normalize_title_for_key(display)
     if not norm:
-        norm = Path(dir_path).name.lower() or "default"
+        norm = leaf_name.lower() or "default"
     if episode_key.season is not None and episode_key.season > 0:
         return f"{norm}::s{episode_key.season:02d}", f"{display} S{episode_key.season:02d}"
     return norm, display

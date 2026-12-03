@@ -146,9 +146,15 @@ class ParserTest(unittest.TestCase):
         self.assertEqual(key.episode, "05")
         self.assertEqual(title, "葬送的芙莉莲")
 
-        title_dir, key_dir = parse_media_filename("01.chs.ass", r"D:\Anime\Sousou no Frieren\Subs")
-        self.assertEqual(title_dir, "Sousou no Frieren")
-        self.assertEqual(key_dir.episode, "01")
+        for dir_sample in (
+            r"D:\Anime\Sousou no Frieren\Subs",
+            "/media/Anime/Sousou no Frieren/Subs",
+            str(Path("Anime") / "Sousou no Frieren" / "Subs"),
+        ):
+            with self.subTest(dir_sample=dir_sample):
+                title_dir, key_dir = parse_media_filename("01.chs.ass", dir_sample)
+                self.assertEqual(title_dir, "Sousou no Frieren")
+                self.assertEqual(key_dir.episode, "01")
 
     def test_filename_language_hints_and_similarity(self) -> None:
         self.assertEqual(extract_filename_language_hint("ep01.scjp.ass"), "简日")
