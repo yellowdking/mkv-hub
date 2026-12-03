@@ -1,0 +1,554 @@
+"""Tests for MuxCore planning, default/forced rules, group policy, and MuxQueueManager."""
+
+from __future__ import annotations
+
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+from mkv_hub.contracts import (
+    EmbeddedTrack,
+    EncodingResult,
+    EpisodeOverride,
+    FontAsset,
+    FontResolution,
+    MediaProbeResult,
+    MuxCorePort,
+    MuxPreset,
+    ScanInventory,
+    SubtitleAnalysis,
+    SubtitleAsset,
+    SubtitleBinding,
+    TrackOverride,
+    VideoAsset,
+)
+from mkv_hub.mux_core import FakeMuxBackend, MuxCore, MuxQueueManager
+
+
+def _video(vid: str, filename: str, dir_path: str) -> VideoAsset:
+    return VideoAsset(
+        id=vid,
+        path=str(Path(dir_path) / filename),
+        filename=filename,
+        dir_path=dir_path,
+        group_key="anime-group",
+        clean_title="Anime",
+    )
+
+
+def _binding(
+    sub_id: str,
+    video_id: str | None,
+    path: str,
+    label: str,
+    *,
+    recommended: bool = True,
+    score: float = 0.95,
+    encoding: str = "utf-8",
+    needs_transcode: bool = False,
+    is_effects: bool = False,
+    fonts: list[str] | None = None,
+) -> SubtitleBinding:
+    ext = Path(path).suffix.lower()
+    return SubtitleBinding(
+        subtitle_id=sub_id,
+        video_id=video_id,
+        status="confirmed" if video_id else "unmatched",
+        score=score,
+        recommended_enabled=recommended,
+        analysis=SubtitleAnalysis(
+            path=path,
+            ext=ext,
+            encoding=EncodingResult(
+                encoding=encoding,
+                needs_transcode=needs_transcode,
+            ),
+            language_label=label,
+            bcp47="und",
+            iso639_2="und",
+            is_effects_only=is_effects,
+            referenced_fonts=list(fonts or []),
+        ),
+    )
+
+
+class _StubSubEngine:
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+
+    def scan_sources(self, paths: list[str]) -> ScanInventory:
+        raise NotImplementedError
+
+    def detect_encoding(self, file_path: str) -> EncodingResult:
+        raise NotImplementedError
+
+    def analyze_subtitle(
+        self, file_path: str, *, encoding: str | None = None
+    ) -> SubtitleAnalysis:
+        raise NotImplementedError
+
+    def match_episodes(self, inventory: ScanInventory):
+        raise NotImplementedError
+
+    def resolve_font_dependencies(
+        self, sub_paths: list[str], font_dirs: list[str]
+    ) -> FontResolution:
+        self.calls.append(list(sub_paths))
+        attached = [f"fonts/{Path(p).stem}.ttf" for p in sub_paths]
+        return FontResolution(attached_fonts=attached, missing_fonts=[])
+
+
+class MuxCorePlannerTest(unittest.TestCase):
+    def test_protocol_conformance(self) -> None:
+        core = MuxCore(FakeMuxBackend())
+        self.assertIsInstance(core, MuxCorePort)
+
+    def test_default_priority_format_tiebreak_and_exclusivity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            v = _video("v1", "Ep01.mkv", tmp)
+            probe = MediaProbeResult(
+                path=v.path,
+                tracks=[
+                    EmbeddedTrack(0, "video", "HEVC", is_default=True),
+                    EmbeddedTrack(1, "audio", "AAC", "jpn", "日语", is_default=True),
+                    EmbeddedTrack(2, "subtitle", "ASS", "eng", "英语", is_default=True),
+                ],
+            )
+            inv = ScanInventory(
+                videos=[v],
+                subtitles=[
+                    SubtitleAsset("s_srt", str(Path(tmp) / "ep01.scjp.srt"), "ep01.scjp.srt", ".srt", tmp, "ep01"),
+                    SubtitleAsset("s_ass", str(Path(tmp) / "ep01.scjp.ass"), "ep01.scjp.ass", ".ass", tmp, "ep01"),
+                    SubtitleAsset("s_chs", str(Path(tmp) / "ep01.chs.ass"), "ep01.chs.ass", ".ass", tmp, "ep01"),
+                ],
+            )
+            bindings = [
+                _binding("s_srt", "v1", inv.subtitles[0].path, "简日"),
+                _binding("s_ass", "v1", inv.subtitles[1].path, "简日"),
+                _binding("s_chs", "v1", inv.subtitles[2].path, "简体"),
+            ]
+            core = MuxCore(FakeMuxBackend())
+            preset = MuxPreset(
+                id="p1",
+                name="简日优先",
+                keep_original_subs=True,
+                default_priority_key="简日优先",
+            )
+            plan = core.build_episode_plan(v, probe, bindings, inv, preset)
+
+            defaults = [t for t in plan.tracks if t.track_type == "subtitle" and t.is_default]
+            self.assertEqual(len(defaults), 1)
+            self.assertEqual(defaults[0].track_key, "ext:s_ass")
+            # Embedded subtitle default was cleared because external subtitle took over.
+            emb_sub = next(t for t in plan.tracks if t.track_key == "emb:subtitle:2")
+            self.assertFalse(emb_sub.is_default)
+
+            # Switch preset to 简体优先 -> s_chs wins.
+            preset_chs = MuxPreset(
+                id="p2",
+                name="简体优先",
+                keep_original_subs=True,
+                default_priority_key="简体优先",
+            )
+            plan_chs = core.build_episode_plan(v, probe, bindings, inv, preset_chs)
+            defaults_chs = [
+                t for t in plan_chs.tracks if t.track_type == "subtitle" and t.is_default
+            ]
+            self.assertEqual(len(defaults_chs), 1)
+            self.assertEqual(defaults_chs[0].track_key, "ext:s_chs")
+
+    def test_effects_track_default_and_forced_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            v = _video("v1", "Ep01.mkv", tmp)
+            probe = MediaProbeResult(
+                path=v.path,
+                tracks=[
+                    EmbeddedTrack(0, "video", "HEVC", is_default=True),
+                    EmbeddedTrack(1, "audio", "AAC", "jpn", "日语", is_default=True),
+                ],
+            )
+            fx_path = str(Path(tmp) / "ep01.fx.ass")
+            sc_path = str(Path(tmp) / "ep01.chs.ass")
+            inv = ScanInventory(
+                videos=[v],
+                subtitles=[
+                    SubtitleAsset("s_fx", fx_path, "ep01.fx.ass", ".ass", tmp, "ep01"),
+                    SubtitleAsset("s_sc", sc_path, "ep01.chs.ass", ".ass", tmp, "ep01"),
+                ],
+            )
+            core = MuxCore(FakeMuxBackend())
+            preset = MuxPreset(id="default", name="默认")
+
+            # Only 1 effects track in episode -> Forced=True, Default=True.
+            plan_only_fx = core.build_episode_plan(
+                v,
+                probe,
+                [_binding("s_fx", "v1", fx_path, "特效", is_effects=True)],
+                inv,
+                preset,
+            )
+            fx_track = next(t for t in plan_only_fx.tracks if t.track_key == "ext:s_fx")
+            self.assertTrue(fx_track.is_forced)
+            self.assertTrue(fx_track.is_default)
+
+            # Effects track + dialogue track -> Forced=True, Default=False on effects.
+            plan_with_dlg = core.build_episode_plan(
+                v,
+                probe,
+                [
+                    _binding("s_fx", "v1", fx_path, "特效", is_effects=True),
+                    _binding("s_sc", "v1", sc_path, "简体"),
+                ],
+                inv,
+                preset,
+            )
+            fx_track2 = next(t for t in plan_with_dlg.tracks if t.track_key == "ext:s_fx")
+            sc_track2 = next(t for t in plan_with_dlg.tracks if t.track_key == "ext:s_sc")
+            self.assertTrue(fx_track2.is_forced)
+            self.assertFalse(fx_track2.is_default)
+            self.assertTrue(sc_track2.is_default)
+
+    def test_no_external_retained_keeps_embedded_default_converged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            v = _video("v1", "Ep01.mkv", tmp)
+            probe = MediaProbeResult(
+                path=v.path,
+                tracks=[
+                    EmbeddedTrack(0, "video", "HEVC", is_default=True),
+                    EmbeddedTrack(1, "subtitle", "ASS", "chi", "简体", is_default=True),
+                    EmbeddedTrack(2, "subtitle", "ASS", "jpn", "日语", is_default=True),
+                ],
+            )
+            inv = ScanInventory(videos=[v])
+            core = MuxCore(FakeMuxBackend())
+            preset = MuxPreset(id="default", name="默认", keep_original_subs=True)
+
+            plan = core.build_episode_plan(v, probe, [], inv, preset)
+            emb_defaults = [
+                t for t in plan.tracks if t.track_type == "subtitle" and t.is_default
+            ]
+            self.assertEqual(len(emb_defaults), 1)
+            self.assertEqual(emb_defaults[0].track_key, "emb:subtitle:1")
+
+    def test_overrides_fonts_missing_idx_transcode_and_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            v_file = Path(tmp) / "Ep01.mkv"
+            v_file.write_bytes(b"video")
+            v = _video("v1", "Ep01.mkv", tmp)
+            probe = MediaProbeResult(path=v.path, tracks=[EmbeddedTrack(0, "video", "HEVC")])
+
+            ass1 = str(Path(tmp) / "ep01.chs.ass")
+            ass2 = str(Path(tmp) / "ep01.cht.ass")
+            idx_missing = str(Path(tmp) / "ep01.idx")
+            unmatched_ass = str(Path(tmp) / "manual.ass")
+
+            inv = ScanInventory(
+                videos=[v],
+                subtitles=[
+                    SubtitleAsset("s1", ass1, "ep01.chs.ass", ".ass", tmp, "ep01"),
+                    SubtitleAsset("s2", ass2, "ep01.cht.ass", ".ass", tmp, "ep01"),
+                    SubtitleAsset(
+                        "s3",
+                        idx_missing,
+                        "ep01.idx",
+                        ".idx",
+                        tmp,
+                        "ep01",
+                        companion_missing=True,
+                    ),
+                    SubtitleAsset("s4", unmatched_ass, "manual.ass", ".ass", tmp, "manual"),
+                ],
+                fonts=[
+                    FontAsset(str(Path(tmp) / "FZLanTing.ttf"), "FZLanTing.ttf", ["FZLanTing"]),
+                ],
+            )
+            bindings = [
+                _binding("s1", "v1", ass1, "简体", encoding="gb18030", needs_transcode=True, fonts=["FZLanTing"]),
+                _binding("s2", "v1", ass2, "繁体", encoding="utf-8", needs_transcode=False, fonts=["MissingFont"]),
+                _binding("s3", "v1", idx_missing, "英语", recommended=True),
+                _binding("s4", None, unmatched_ass, "简日", recommended=False, fonts=["FZLanTing"]),
+            ]
+            override = EpisodeOverride(
+                video_id="v1",
+                subtitle_video_overrides={"s4": "v1"},
+                track_overrides={
+                    "ext:s2": TrackOverride(enabled=False),
+                    "ext:s3": TrackOverride(enabled=True),  # Cannot enable missing .sub
+                    "ext:s4": TrackOverride(track_name="手动绑定", is_default=True),
+                },
+            )
+            sub_engine = _StubSubEngine()
+            core = MuxCore(FakeMuxBackend())
+            preset = MuxPreset(id="default", name="默认")
+
+            plan = core.build_episode_plan(
+                v, probe, bindings, inv, preset, override=override, sub_engine=sub_engine
+            )
+            self.assertTrue(plan.duplicate_conflict)
+
+            t_s1 = next(t for t in plan.tracks if t.track_key == "ext:s1")
+            t_s2 = next(t for t in plan.tracks if t.track_key == "ext:s2")
+            t_s3 = next(t for t in plan.tracks if t.track_key == "ext:s3")
+            t_s4 = next(t for t in plan.tracks if t.track_key == "ext:s4")
+
+            self.assertTrue(t_s1.needs_transcode)
+            self.assertFalse(t_s2.enabled)
+            self.assertFalse(t_s3.enabled)
+            self.assertEqual(t_s3.disabled_reason, "缺少 .sub")
+            self.assertTrue(t_s4.enabled)
+            self.assertEqual(t_s4.track_name, "手动绑定")
+            self.assertTrue(t_s4.is_default)
+            self.assertFalse(t_s1.is_default)
+
+            # Only enabled ASS tracks (s1, s4) passed to font resolver; disabled s2 excluded.
+            self.assertEqual(sub_engine.calls, [[ass1, unmatched_ass]])
+
+            # Fallback font resolver when sub_engine=None
+            plan_fallback = core.build_episode_plan(
+                v, probe, bindings, inv, preset, override=override, sub_engine=None
+            )
+            self.assertEqual(plan_fallback.attached_fonts, [str(Path(tmp) / "FZLanTing.ttf")])
+            self.assertEqual(plan_fallback.missing_fonts, [])
+
+    def test_apply_group_policy_semantic_sync_and_locks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            core = MuxCore(FakeMuxBackend())
+            preset = MuxPreset(id="default", name="默认")
+
+            v1 = _video("v1", "Ep01.mkv", tmp)
+            v2 = _video("v2", "Ep02.mkv", tmp)
+            probe1 = MediaProbeResult(
+                path=v1.path,
+                tracks=[
+                    EmbeddedTrack(0, "video", "HEVC", is_default=True),
+                    EmbeddedTrack(1, "audio", "AAC", "jpn", "日语", is_default=True),
+                    EmbeddedTrack(2, "audio", "AAC", "eng", "英语", is_default=False),
+                ],
+            )
+            probe2 = MediaProbeResult(
+                path=v2.path,
+                tracks=[
+                    EmbeddedTrack(0, "video", "HEVC", is_default=True),
+                    EmbeddedTrack(1, "audio", "AAC", "jpn", "日语", is_default=True),
+                    EmbeddedTrack(2, "audio", "AAC", "eng", "英语", is_default=False),
+                ],
+            )
+            inv = ScanInventory(
+                videos=[v1, v2],
+                subtitles=[
+                    SubtitleAsset("s1_sc", str(Path(tmp) / "01.sc.ass"), "01.sc.ass", ".ass", tmp, "01"),
+                    SubtitleAsset("s1_tc", str(Path(tmp) / "01.tc.ass"), "01.tc.ass", ".ass", tmp, "01"),
+                    SubtitleAsset("s2_tc", str(Path(tmp) / "02.tc.ass"), "02.tc.ass", ".ass", tmp, "02"),
+                    SubtitleAsset("s2_sc", str(Path(tmp) / "02.sc.ass"), "02.sc.ass", ".ass", tmp, "02"),
+                ],
+            )
+            src_override = EpisodeOverride(
+                video_id="v1",
+                track_overrides={
+                    "emb:audio:2": TrackOverride(enabled=False),
+                    "ext:s1_sc": TrackOverride(track_name="主简体", is_default=True),
+                    "ext:s1_tc": TrackOverride(enabled=False),
+                },
+            )
+            source_plan = core.build_episode_plan(
+                v1,
+                probe1,
+                [
+                    _binding("s1_sc", "v1", inv.subtitles[0].path, "简体"),
+                    _binding("s1_tc", "v1", inv.subtitles[1].path, "繁体"),
+                ],
+                inv,
+                preset,
+                override=src_override,
+            )
+            # Notice Ep02 has reversed subtitle order: 繁体 first, 简体 second!
+            target_plan = core.build_episode_plan(
+                v2,
+                probe2,
+                [
+                    _binding("s2_tc", "v2", inv.subtitles[2].path, "繁体"),
+                    _binding("s2_sc", "v2", inv.subtitles[3].path, "简体"),
+                ],
+                inv,
+                preset,
+            )
+            # Ep02 has a locked track_name on s2_sc that must NOT be overwritten.
+            target_override = EpisodeOverride(
+                video_id="v2",
+                track_overrides={
+                    "ext:s2_sc": TrackOverride(track_name="第2集锁定名"),
+                },
+            )
+            synced = core.apply_group_policy(
+                source_plan, [target_plan], {"v2": target_override}
+            )
+            self.assertEqual(len(synced), 1)
+            ep2 = synced[0]
+
+            ep2_audio2 = next(t for t in ep2.tracks if t.track_key == "emb:audio:2")
+            ep2_tc = next(t for t in ep2.tracks if t.track_key == "ext:s2_tc")
+            ep2_sc = next(t for t in ep2.tracks if t.track_key == "ext:s2_sc")
+
+            self.assertFalse(ep2_audio2.enabled)
+            self.assertFalse(ep2_tc.enabled)
+            self.assertFalse(ep2_tc.is_default)
+            self.assertTrue(ep2_sc.enabled)
+            self.assertTrue(ep2_sc.is_default)
+            self.assertEqual(ep2_sc.track_name, "第2集锁定名")
+
+
+class MuxQueueManagerTest(unittest.TestCase):
+    def _make_plan(self, root: Path, vid: str, name: str) -> object:
+        from mkv_hub.contracts import EpisodePlan
+
+        v_path = root / f"{name}.mkv"
+        v_path.write_bytes(b"video")
+        out_dir = root / "out"
+        return EpisodePlan(
+            video=_video(vid, f"{name}.mkv", str(root)),
+            output_dir=str(out_dir),
+            output_filename=f"{name}.mkv",
+            output_path=str(out_dir / f"{name}.mkv"),
+        )
+
+    def test_concurrency_up_to_four(self) -> None:
+        active = 0
+        peak = 0
+        lock = threading.Lock()
+
+        class TrackingBackend(FakeMuxBackend):
+            def mux(self, plan, **kwargs):
+                nonlocal active, peak
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                try:
+                    time.sleep(0.05)
+                    return super().mux(plan, **kwargs)
+                finally:
+                    with lock:
+                        active -= 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backend = TrackingBackend(progress_steps=[50, 100])
+            qm = MuxQueueManager(backend, concurrency=3)
+            plans = [self._make_plan(root, f"v{i}", f"ep0{i}") for i in range(1, 7)]
+            qm.enqueue_many(plans)
+            qm.start()
+            self.assertTrue(qm.wait_all(timeout=5.0))
+            self.assertGreaterEqual(peak, 2)
+            self.assertLessEqual(peak, 3)
+            self.assertTrue(all(j.status == "done" for j in qm.list_jobs()))
+            qm.stop()
+
+    def test_pause_cancel_retry_and_clear(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fail_target = str(root / "out" / "ep02.mkv")
+            backend = FakeMuxBackend(
+                progress_steps=[30, 70, 100],
+                step_delay=0.02,
+                fail_paths={fail_target},
+            )
+            updates: list[tuple[str, str]] = []
+            qm = MuxQueueManager(
+                backend,
+                concurrency=1,
+                on_job_update=lambda j: updates.append((j.job_id, j.status)),
+            )
+
+            j1 = qm.enqueue(self._make_plan(root, "v1", "ep01"), job_id="j1")
+            j2 = qm.enqueue(self._make_plan(root, "v2", "ep02"), job_id="j2")
+            j3 = qm.enqueue(self._make_plan(root, "v3", "ep03"), job_id="j3")
+
+            self.assertTrue(qm.pause_job(j3.job_id))
+            self.assertTrue(qm.is_job_paused(j3.job_id))
+
+            qm.start()
+            # Wait for j1 done and j2 failed; j3 stays paused in waiting.
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                s1 = qm.get_job(j1.job_id).status
+                s2 = qm.get_job(j2.job_id).status
+                if s1 == "done" and s2 == "failed":
+                    break
+                time.sleep(0.02)
+
+            self.assertEqual(qm.get_job(j1.job_id).status, "done")
+            self.assertEqual(qm.get_job(j2.job_id).status, "failed")
+            self.assertEqual(qm.get_job(j3.job_id).status, "waiting")
+
+            # Cancel paused j3
+            self.assertTrue(qm.cancel_job(j3.job_id))
+            self.assertEqual(qm.get_job(j3.job_id).status, "cancelled")
+
+            # Clear failure condition and retry failed j2
+            backend.set_fail_paths(set())
+            self.assertTrue(qm.retry_job(j2.job_id))
+            self.assertTrue(qm.wait_all(timeout=5.0))
+            self.assertEqual(qm.get_job(j2.job_id).status, "done")
+
+            removed = qm.clear_completed()
+            self.assertEqual(removed, 3)
+            self.assertEqual(qm.list_jobs(), [])
+            qm.stop()
+
+    def test_pause_running_job_and_resume(self) -> None:
+        started = threading.Event()
+
+        class BlockingBackend(FakeMuxBackend):
+            def __init__(self) -> None:
+                super().__init__(progress_steps=[50, 100], step_delay=0.02)
+                self.first_run = True
+
+            def mux(self, plan, *, duplicate_policy="rename", on_progress=None, cancel_check=None):
+                if self.first_run:
+                    self.first_run = False
+                    started.set()
+                    while cancel_check is None or not cancel_check():
+                        time.sleep(0.01)
+                    return super().mux(
+                        plan,
+                        duplicate_policy=duplicate_policy,
+                        on_progress=on_progress,
+                        cancel_check=cancel_check,
+                    )
+                return super().mux(
+                    plan,
+                    duplicate_policy=duplicate_policy,
+                    on_progress=on_progress,
+                    cancel_check=cancel_check,
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backend = BlockingBackend()
+            qm = MuxQueueManager(backend, concurrency=1)
+            job = qm.enqueue(self._make_plan(root, "v1", "ep01"), job_id="run1")
+            qm.start()
+            self.assertTrue(started.wait(timeout=2.0))
+            self.assertTrue(qm.pause_job(job.job_id))
+
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                snap = qm.get_job(job.job_id)
+                if snap is not None and snap.status == "waiting" and qm.is_job_paused(job.job_id):
+                    break
+                time.sleep(0.01)
+
+            snap = qm.get_job(job.job_id)
+            assert snap is not None
+            self.assertEqual(snap.status, "waiting")
+            self.assertTrue(qm.is_job_paused(job.job_id))
+
+            self.assertTrue(qm.resume_job(job.job_id))
+            self.assertTrue(qm.wait_all(timeout=5.0))
+            self.assertEqual(qm.get_job(job.job_id).status, "done")
+            qm.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,132 @@
+"""Automated compliance checks for minimalist UI copy rules."""
+
+from __future__ import annotations
+
+import re
+import unittest
+from html.parser import HTMLParser
+from pathlib import Path
+
+UI_STATIC_DIR = (
+    Path(__file__).resolve().parents[2] / "src" / "mkv_hub" / "ui_app" / "static"
+)
+
+FORBIDDEN_UI_TERMS: tuple[str, ...] = (
+    "BCP-47",
+    "ISO-639",
+    "UTF-8",
+    "GB18030",
+    "Shift_JIS",
+    "SFNT",
+    "pywebview",
+    "WebView",
+    "REST",
+    "HTTP",
+    "JSON",
+    "DOM",
+    "原子替换",
+    "转码",
+    "协议",
+    "算法",
+    "引擎",
+    "基于",
+    "内置",
+    "自动采用",
+    "高准确率",
+    "硬件级",
+    "推荐",
+    "说明：",
+    "提示：",
+)
+
+REQUIRED_CORE_LABELS: tuple[str, ...] = (
+    "mkv-hub",
+    "工作台",
+    "队列",
+    "预设",
+    "设置",
+    "导入",
+    "匹配",
+    "清空",
+    "预览",
+    "开始",
+    "重置",
+    "保存",
+    "覆盖已有文件？",
+)
+
+
+class _VisibleTextExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+        self._skip = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in ("script", "style"):
+            self._skip = True
+        for key, val in attrs:
+            if key in ("placeholder", "title", "aria-label") and val:
+                self.parts.append(val)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("script", "style"):
+            self._skip = False
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip:
+            stripped = data.strip()
+            if stripped:
+                self.parts.append(stripped)
+
+
+def _extract_js_string_literals(js_text: str) -> list[str]:
+    literals = re.findall(r'"([^"\\]*(?:\\.[^"\\]*)*)"|\'([^\'\\]*(?:\\.[^\'\\]*)*)\'|`([^`\\]*(?:\\.[^`\\]*)*)`', js_text)
+    out: list[str] = []
+    for groups in literals:
+        val = next((g for g in groups if g), "")
+        if not val:
+            continue
+        # Skip API routes, CSS/HTML fragments, browser event names, and property/id keys.
+        if val == "DOMContentLoaded" or val.startswith(
+            ("/api/", "<", "<tr>", "btn-", "tab-", "chk-", "set-", "preset-")
+        ):
+            continue
+        out.append(val)
+    return out
+
+
+class MinimalistCopyComplianceTest(unittest.TestCase):
+    def test_no_forbidden_technical_or_promotional_copy(self) -> None:
+        html_text = (UI_STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        js_text = (UI_STATIC_DIR / "app.js").read_text(encoding="utf-8")
+
+        extractor = _VisibleTextExtractor()
+        extractor.feed(html_text)
+        visible_html = "\n".join(extractor.parts)
+        js_strings = "\n".join(_extract_js_string_literals(js_text))
+        combined = f"{visible_html}\n{js_strings}"
+
+        for term in FORBIDDEN_UI_TERMS:
+            self.assertNotIn(
+                term,
+                combined,
+                f"Forbidden term found in UI visible copy: {term}",
+            )
+
+        # Disallow version advertising like v0.1.0 or v103.0 in visible UI copy.
+        version_hits = re.findall(r"\bv\d+\.\d+(?:\.\d+)?\b", combined, re.IGNORECASE)
+        self.assertEqual(
+            version_hits,
+            [],
+            f"Version strings should not appear in UI copy: {version_hits}",
+        )
+
+    def test_required_minimalist_labels_present(self) -> None:
+        html_text = (UI_STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        for label in REQUIRED_CORE_LABELS:
+            self.assertIn(label, html_text, f"Missing required label: {label}")
+
+
+if __name__ == "__main__":
+    unittest.main()
