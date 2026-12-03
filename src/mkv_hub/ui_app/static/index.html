@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>mkv-hub</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="topbar">
+      <div class="brand">mkv-hub</div>
+      <nav class="tabs" role="tablist">
+        <button type="button" class="tab active" data-tab="workbench">工作台</button>
+        <button type="button" class="tab" data-tab="queue">队列 <span id="queue-badge" class="badge hidden">0</span></button>
+        <button type="button" class="tab" data-tab="presets">预设</button>
+        <button type="button" class="tab" data-tab="settings">设置</button>
+      </nav>
+      <div class="topbar-right">
+        <button type="button" id="tool-status-pill" class="status-pill">检测中</button>
+      </div>
+    </header>
+
+    <div id="toast" class="toast hidden" role="alert"></div>
+
+    <main class="main-area">
+      <!-- 工作台 -->
+      <section id="tab-workbench" class="tab-panel active">
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <button type="button" id="btn-pick-files" class="btn">导入文件</button>
+            <button type="button" id="btn-pick-folder" class="btn">导入文件夹</button>
+            <input type="text" id="input-import-path" class="input path-input" placeholder="输入文件或文件夹路径">
+            <button type="button" id="btn-import-path" class="btn">导入</button>
+          </div>
+          <div class="toolbar-group">
+            <button type="button" id="btn-rematch" class="btn">匹配</button>
+            <button type="button" id="btn-clear" class="btn">清空</button>
+            <select id="select-preset" class="select" aria-label="预设"></select>
+            <button type="button" id="btn-start-mux" class="btn primary">开始</button>
+          </div>
+        </div>
+
+        <div id="dropzone" class="dropzone">
+          <div class="dropzone-text">拖入文件夹、视频或字幕</div>
+        </div>
+
+        <section id="pending-panel" class="pending-panel hidden">
+          <div class="section-head">
+            <span class="section-title">待处理</span>
+            <span id="pending-count" class="badge warn">0</span>
+          </div>
+          <div id="pending-list" class="pending-list"></div>
+        </section>
+
+        <div id="workbench-split" class="workbench-split hidden">
+          <aside class="group-pane">
+            <div class="pane-head">分组</div>
+            <div id="group-list" class="group-list"></div>
+          </aside>
+
+          <section class="inspector-pane">
+            <div id="inspector-empty" class="empty-state">选择剧集</div>
+            <div id="inspector-body" class="inspector-body hidden">
+              <div class="inspector-head">
+                <div class="inspector-title-row">
+                  <span id="ep-source-name" class="ep-title"></span>
+                  <span id="ep-conflict-badge" class="badge danger hidden">重名</span>
+                </div>
+                <div class="inspector-actions">
+                  <button type="button" id="btn-ep-preview" class="btn">预览</button>
+                  <button type="button" id="btn-ep-reset" class="btn">重置</button>
+                  <button type="button" id="btn-group-sync" class="btn">应用到全组</button>
+                </div>
+              </div>
+
+              <div class="ep-meta-row">
+                <label class="field inline-field">
+                  <span>输出文件名</span>
+                  <input type="text" id="input-ep-output-name" class="input" placeholder="输出文件名">
+                </label>
+                <label class="toggle-chip"><input type="checkbox" id="chk-keep-audio"><span>保留原音轨</span></label>
+                <label class="toggle-chip"><input type="checkbox" id="chk-keep-subs"><span>保留原字幕</span></label>
+                <label class="toggle-chip"><input type="checkbox" id="chk-attach-fonts"><span>挂载字体</span></label>
+              </div>
+
+              <div class="table-wrap">
+                <table class="tracks-table">
+                  <thead>
+                    <tr>
+                      <th>保留</th>
+                      <th>类型</th>
+                      <th>来源</th>
+                      <th>语言</th>
+                      <th>轨道名</th>
+                      <th>默认</th>
+                      <th>强制</th>
+                      <th>状态</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tracks-tbody"></tbody>
+                </table>
+              </div>
+
+              <div id="fonts-bar" class="fonts-bar hidden"></div>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- 队列 -->
+      <section id="tab-queue" class="tab-panel">
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <button type="button" id="btn-retry-failed" class="btn">重试失败</button>
+            <button type="button" id="btn-clear-done" class="btn">清空已完成</button>
+            <button type="button" id="btn-cancel-all" class="btn danger">停止</button>
+          </div>
+        </div>
+        <div id="queue-empty" class="empty-state">暂无任务</div>
+        <div id="queue-list" class="queue-list"></div>
+      </section>
+
+      <!-- 预设 -->
+      <section id="tab-presets" class="tab-panel">
+        <div class="presets-layout">
+          <aside class="preset-sidebar">
+            <div class="pane-head">
+              <span>预设</span>
+              <button type="button" id="btn-new-preset" class="btn small">新建</button>
+            </div>
+            <div id="preset-list" class="preset-list"></div>
+          </aside>
+          <section class="preset-editor">
+            <div class="form-grid">
+              <label class="field">
+                <span>预设名称</span>
+                <input type="text" id="preset-name" class="input" placeholder="预设名称">
+              </label>
+              <label class="field">
+                <span>默认轨</span>
+                <select id="preset-priority" class="select"></select>
+              </label>
+              <label class="field">
+                <span>重名</span>
+                <select id="preset-duplicate" class="select">
+                  <option value="rename">改名</option>
+                  <option value="skip">跳过</option>
+                  <option value="overwrite">覆盖</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>命名格式</span>
+                <input type="text" id="preset-template" class="input" placeholder="{name}">
+              </label>
+              <label class="field full-span">
+                <span>输出目录</span>
+                <div class="input-row">
+                  <input type="text" id="preset-output-dir" class="input" placeholder="选择输出目录">
+                  <button type="button" id="btn-preset-browse" class="btn">浏览</button>
+                </div>
+              </label>
+              <div class="toggles-row full-span">
+                <label class="toggle-chip"><input type="checkbox" id="preset-keep-audio"><span>保留原音轨</span></label>
+                <label class="toggle-chip"><input type="checkbox" id="preset-keep-subs"><span>保留原字幕</span></label>
+                <label class="toggle-chip"><input type="checkbox" id="preset-attach-fonts"><span>挂载字体</span></label>
+              </div>
+            </div>
+            <div class="form-actions">
+              <button type="button" id="btn-save-preset" class="btn primary">保存</button>
+              <button type="button" id="btn-apply-preset" class="btn">应用</button>
+              <button type="button" id="btn-delete-preset" class="btn danger">删除</button>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- 设置 -->
+      <section id="tab-settings" class="tab-panel">
+        <div class="settings-card">
+          <div class="form-grid">
+            <label class="field full-span">
+              <span>mkvmerge</span>
+              <div class="input-row">
+                <input type="text" id="set-mkvmerge-path" class="input" placeholder="mkvmerge 路径">
+                <button type="button" id="btn-detect-tools" class="btn">检测</button>
+                <span id="settings-tool-badge" class="status-pill">检测中</span>
+              </div>
+            </label>
+            <label class="field">
+              <span>并发数</span>
+              <select id="set-concurrency" class="select">
+                <option value="1">1</option>
+                <option value="2">2</option>
+                <option value="3">3</option>
+                <option value="4">4</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>重名</span>
+              <select id="set-duplicate" class="select">
+                <option value="rename">改名</option>
+                <option value="skip">跳过</option>
+                <option value="overwrite">覆盖</option>
+              </select>
+            </label>
+            <label class="field full-span">
+              <span>输出目录</span>
+              <div class="input-row">
+                <input type="text" id="set-output-dir" class="input" placeholder="选择输出目录">
+                <button type="button" id="btn-set-browse" class="btn">浏览</button>
+              </div>
+            </label>
+          </div>
+          <div class="form-actions">
+            <button type="button" id="btn-save-settings" class="btn primary">保存</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 预览弹窗 -->
+  <div id="preview-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card wide">
+      <div class="modal-head">
+        <span>预览</span>
+        <button type="button" id="btn-close-preview" class="btn small">关闭</button>
+      </div>
+      <div id="preview-content" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- 覆盖确认弹窗 -->
+  <div id="confirm-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span>覆盖已有文件？</span>
+      </div>
+      <div id="confirm-conflicts" class="modal-body"></div>
+      <div class="modal-foot">
+        <button type="button" id="btn-confirm-cancel" class="btn">取消</button>
+        <button type="button" id="btn-confirm-ok" class="btn danger">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
