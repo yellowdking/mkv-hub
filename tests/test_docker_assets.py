@@ -1,0 +1,176 @@
+"""Validation tests for Docker and CI/CD workflow assets."""
+
+from __future__ import annotations
+
+import re
+import tomllib
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _read_text(rel_path: str) -> str:
+    return (ROOT / rel_path).read_text(encoding="utf-8")
+
+
+class DockerAssetsTest(unittest.TestCase):
+    def test_dockerfile_contains_required_instructions(self) -> None:
+        text = _read_text("Dockerfile")
+        self.assertIn("FROM python:3.12-slim", text)
+        for pkg in ("mkvtoolnix", "tini", "gosu", "ca-certificates"):
+            self.assertIn(pkg, text)
+        self.assertIn("--no-install-recommends", text)
+        self.assertIn("/var/lib/apt/lists/*", text)
+        self.assertIn("pyproject.toml", text)
+        self.assertIn("README.md", text)
+        self.assertIn("pip install --no-cache-dir --no-deps .", text)
+        self.assertIn("docker/entrypoint.sh", text)
+        self.assertIn("/usr/local/bin/docker-entrypoint.sh", text)
+        self.assertIn("sed -i 's/\\r$//'", text)
+        self.assertIn("chmod 755", text)
+        for env_pair in (
+            "PYTHONUNBUFFERED=1",
+            "LANG=C.UTF-8",
+            "LC_ALL=C.UTF-8",
+            "MKV_HUB_CONTAINER=1",
+            "MKV_HUB_HOST=0.0.0.0",
+            "MKV_HUB_PORT=8080",
+            "MKV_HUB_CONFIG=/config/config.json",
+            "MKV_HUB_MEDIA_DIR=/media",
+        ):
+            self.assertIn(env_pair, text)
+        self.assertIn('VOLUME ["/config", "/media", "/output"]', text)
+        self.assertIn("EXPOSE 8080", text)
+        self.assertIn("HEALTHCHECK", text)
+        self.assertIn("http://127.0.0.1:8080/api/health", text)
+        self.assertIn(
+            'ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]',
+            text,
+        )
+        self.assertIn('CMD ["mkv-hub", "--web", "--no-open"]', text)
+
+    def test_entrypoint_script_uses_lf_and_handles_puid_pgid(self) -> None:
+        raw = (ROOT / "docker" / "entrypoint.sh").read_bytes()
+        self.assertNotIn(b"\r", raw, "docker/entrypoint.sh must use LF line endings")
+        text = raw.decode("utf-8")
+        self.assertTrue(text.startswith("#!/bin/sh\n"))
+        self.assertIn("mkdir -p /config /media /output", text)
+        self.assertIn("PUID", text)
+        self.assertIn("PGID", text)
+        self.assertIn('chown -R "${PUID}:${PGID}" /config', text)
+        self.assertIn('exec gosu "${PUID}:${PGID}" "$@"', text)
+        self.assertIn('exec "$@"', text)
+
+    def test_dockerignore_excludes_non_runtime_paths(self) -> None:
+        lines = {
+            line.strip()
+            for line in _read_text(".dockerignore").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        }
+        expected = {
+            ".git",
+            ".github",
+            "__pycache__",
+            "*.py[cod]",
+            "*.egg-info",
+            "build",
+            "dist",
+            ".venv",
+            "venv",
+            "tests",
+            "packaging",
+        }
+        self.assertTrue(expected.issubset(lines), f"Missing patterns: {expected - lines}")
+
+    def test_docker_compose_configuration(self) -> None:
+        text = _read_text("docker-compose.yml")
+        self.assertNotIn("\t", text)
+        self.assertIn("image: bbplin/mkv-hub:latest", text)
+        self.assertIn("ghcr.io/yellowdking/mkv-hub:latest", text)
+        self.assertIn("8080:8080", text)
+        self.assertIn("./config:/config", text)
+        self.assertIn("./media:/media", text)
+        self.assertIn("./output:/output", text)
+        self.assertIn("TZ=Asia/Shanghai", text)
+        self.assertIn("PUID", text)
+        self.assertIn("PGID", text)
+        self.assertIn("restart: unless-stopped", text)
+
+    def test_ci_workflow_has_test_and_docker_smoke_jobs(self) -> None:
+        text = _read_text(".github/workflows/ci.yml")
+        self.assertNotIn("\t", text)
+        self.assertIn("test-and-build:", text)
+        self.assertIn('"3.12"', text)
+        self.assertIn('"3.13"', text)
+        self.assertIn("docker-smoke:", text)
+        self.assertIn("needs: test-and-build", text)
+        self.assertIn("runs-on: ubuntu-latest", text)
+        self.assertIn("docker build -t mkv-hub:ci .", text)
+        self.assertIn("127.0.0.1:18080:8080", text)
+        for token in (
+            "/api/health",
+            "/api/state",
+            "mkvmerge_available",
+            "已就绪",
+            "/api/fs/list",
+            "/api/import",
+            "/api/queue/start",
+            "gb18030",
+        ):
+            self.assertIn(token, text)
+
+    def test_docker_publish_workflow_configuration(self) -> None:
+        text = _read_text(".github/workflows/docker-publish.yml")
+        self.assertNotIn("\t", text)
+        self.assertIn("workflow_dispatch:", text)
+        self.assertIn("paths-ignore:", text)
+        self.assertIn('"**/*.md"', text)
+        self.assertIn('"v*"', text)
+        self.assertIn("contents: read", text)
+        self.assertIn("packages: write", text)
+        self.assertIn("actions/checkout@v4", text)
+        self.assertIn("docker/setup-qemu-action@v3", text)
+        self.assertIn("docker/setup-buildx-action@v3", text)
+        self.assertIn("docker/login-action@v3", text)
+        self.assertIn("docker/build-push-action@v6", text)
+        self.assertIn(
+            "secrets.DOCKERHUB_USERNAME || vars.DOCKERHUB_USERNAME || "
+            "secrets.DOCKER_HUB_USERNAME || vars.DOCKER_HUB_USERNAME || "
+            "secrets.DOCKER_USERNAME || vars.DOCKER_USERNAME",
+            text,
+        )
+        self.assertIn(
+            "secrets.DOCKERHUB_TOKEN || secrets.DOCKER_HUB_TOKEN || "
+            "secrets.DOCKER_TOKEN || secrets.DOCKER_PASSWORD",
+            text,
+        )
+        self.assertIn("::error::", text)
+        self.assertIn("ghcr.io/yellowdking/mkv-hub", text)
+        self.assertIn("linux/amd64,linux/arm64", text)
+        self.assertIn("cache-from: type=gha", text)
+        self.assertIn("cache-to: type=gha,mode=max", text)
+        for tag_suffix in (":latest", ":v${SEMVER}", ":${SEMVER}", ":${MAJOR_MINOR}"):
+            self.assertIn(tag_suffix, text)
+
+        pyproject = tomllib.loads(_read_text("pyproject.toml"))
+        semver = pyproject["project"]["version"]
+        self.assertIn("pyproject.toml", text)
+        self.assertIn("refs/tags/v*", text)
+        self.assertRegex(semver, r"^\d+\.\d+\.\d+")
+        extracted = re.search(
+            r'^version\s*=\s*"([^"]+)"',
+            _read_text("pyproject.toml"),
+            re.M,
+        )
+        self.assertIsNotNone(extracted)
+        self.assertEqual(extracted.group(1), semver)
+
+    def test_readme_documents_docker_usage(self) -> None:
+        text = _read_text("README.md")
+        for token in ("docker run", "docker compose", "8080", "/config", "/media", "/output"):
+            self.assertIn(token, text)
+
+
+if __name__ == "__main__":
+    unittest.main()

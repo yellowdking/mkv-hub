@@ -20,7 +20,7 @@ from mkv_hub.contracts import (
 
 class ContractsSmokeTest(unittest.TestCase):
     def test_version_and_language_mappings_complete(self) -> None:
-        self.assertEqual(__version__, "0.1.0")
+        self.assertEqual(__version__, "0.2.0")
         for label in LANGUAGE_LABELS:
             self.assertIn(label, LANGUAGE_MAPPINGS)
             bcp47, iso639_2 = LANGUAGE_MAPPINGS[label]

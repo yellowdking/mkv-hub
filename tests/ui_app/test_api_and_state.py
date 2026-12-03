@@ -2,21 +2,29 @@
 
 from __future__ import annotations
 
+import importlib
 import json
+import os
+import sys
 import tempfile
 import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 from mkv_hub.contracts import EmbeddedTrack, MediaProbeResult
 from mkv_hub.mux_core import FakeMuxBackend
 from mkv_hub.ui_app.desktop import extract_drop_paths
 from mkv_hub.ui_app.main import build_parser
-from mkv_hub.ui_app.server import DialogHandlers, create_http_server
-from mkv_hub.ui_app.state import AppService
+from mkv_hub.ui_app.server import DialogHandlers, create_http_server, list_filesystem
+from mkv_hub.ui_app.state import AppService, is_desktop_open_supported
+
+ui_main = importlib.import_module("mkv_hub.ui_app.main")
 
 
 class _HttpClient:
@@ -435,6 +443,172 @@ class UiAppApiAndStateTest(unittest.TestCase):
         self.assertEqual(args.port, 8765)
         self.assertTrue(args.mock)
         self.assertTrue(args.no_open)
+        self.assertEqual(args.host, "127.0.0.1")
+
+    def test_host_port_env_and_wildcard_browser_url(self) -> None:
+        with patch.dict(
+            os.environ,
+            {"MKV_HUB_HOST": "0.0.0.0", "MKV_HUB_PORT": "8090"},
+        ):
+            args = build_parser().parse_args(["--web"])
+            self.assertEqual(args.host, "0.0.0.0")
+            self.assertEqual(args.port, 8090)
+
+        with patch.dict(os.environ, {"MKV_HUB_PORT": "not-a-number"}):
+            args = build_parser().parse_args([])
+            self.assertEqual(args.port, 0)
+
+        with patch.dict(os.environ, {"MKV_HUB_PORT": "99999"}):
+            args = build_parser().parse_args([])
+            self.assertEqual(args.port, 0)
+
+        for wildcard_host in ("0.0.0.0", "::"):
+            fake_server = MagicMock()
+            fake_server.server_address = (wildcard_host, 18080)
+            with (
+                patch.object(ui_main, "AppService") as mock_service_cls,
+                patch.object(
+                    ui_main, "create_http_server", return_value=fake_server
+                ) as mock_create,
+                patch.object(ui_main.webbrowser, "open") as mock_open,
+                patch.object(ui_main.time, "sleep", side_effect=KeyboardInterrupt),
+            ):
+                rc = ui_main.main(
+                    ["--web", "--host", wildcard_host, "--port", "18080", "--mock"]
+                )
+            self.assertEqual(rc, 0)
+            mock_create.assert_called_once()
+            self.assertEqual(mock_create.call_args.kwargs["host"], wildcard_host)
+            self.assertEqual(mock_create.call_args.kwargs["port"], 18080)
+            mock_open.assert_called_once_with("http://127.0.0.1:18080/")
+            mock_service_cls.return_value.shutdown.assert_called_once()
+
+    def test_headless_open_dir_protection(self) -> None:
+        with patch.dict(os.environ, {"MKV_HUB_CONTAINER": "1"}):
+            self.assertFalse(is_desktop_open_supported())
+            status_state, state = self.client.request("GET", "/api/state")
+            self.assertEqual(status_state, 200)
+            self.assertFalse(state["tools"]["desktop_open_supported"])
+
+            status_open, payload = self.client.request(
+                "POST", "/api/queue/open_dir", {"path": str(self.out_dir)}
+            )
+            self.assertEqual(status_open, 400)
+            self.assertEqual(payload["error"], "当前环境不支持打开目录")
+
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(sys, "platform", "linux"),
+            patch("mkv_hub.ui_app.state.shutil.which", return_value=None),
+        ):
+            self.assertFalse(is_desktop_open_supported())
+
+        with (
+            patch.dict(os.environ, {"DISPLAY": ":0"}, clear=True),
+            patch.object(sys, "platform", "linux"),
+            patch("mkv_hub.ui_app.state.shutil.which", return_value=None),
+        ):
+            self.assertTrue(is_desktop_open_supported())
+
+    def test_fs_list_endpoint_and_filters(self) -> None:
+        browse_root = self.root / "Browse"
+        browse_root.mkdir()
+        (browse_root / "zeta").mkdir()
+        (browse_root / "alpha").mkdir()
+        (browse_root / ".hidden_dir").mkdir()
+        (browse_root / ".hidden.mkv").write_bytes(b"h")
+        (browse_root / "movie.mkv").write_bytes(b"v")
+        (browse_root / "subs.ass").write_text("", encoding="utf-8")
+        (browse_root / "readme.txt").write_text("ignore", encoding="utf-8")
+
+        q_dirs = urllib.parse.urlencode({"path": str(browse_root), "include_files": "0"})
+        status, data_dirs = self.client.request("GET", f"/api/fs/list?{q_dirs}")
+        self.assertEqual(status, 200)
+        self.assertEqual(data_dirs["current_path"], str(browse_root.resolve()))
+        self.assertEqual(data_dirs["parent_path"], str(self.root.resolve()))
+        self.assertTrue(isinstance(data_dirs["roots"], list))
+        self.assertEqual(
+            [(e["name"], e["is_dir"]) for e in data_dirs["entries"]],
+            [("alpha", True), ("zeta", True)],
+        )
+
+        q_files = urllib.parse.urlencode({"path": str(browse_root), "include_files": "1"})
+        status, data_files = self.client.request("GET", f"/api/fs/list?{q_files}")
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [(e["name"], e["is_dir"]) for e in data_files["entries"]],
+            [
+                ("alpha", True),
+                ("zeta", True),
+                ("movie.mkv", False),
+                ("subs.ass", False),
+            ],
+        )
+
+        with patch.dict(os.environ, {"MKV_HUB_MEDIA_DIR": str(browse_root)}):
+            status, default_res = self.client.request("GET", "/api/fs/list")
+            self.assertEqual(status, 200)
+            self.assertEqual(default_res["current_path"], str(browse_root.resolve()))
+            self.assertTrue(
+                any(r["path"] == str(browse_root.resolve()) for r in default_res["roots"])
+            )
+
+        q_missing = urllib.parse.urlencode({"path": str(self.root / "no_such_dir")})
+        status_missing, _ = self.client.request("GET", f"/api/fs/list?{q_missing}")
+        self.assertEqual(status_missing, 404)
+
+        # Verify POSIX root system directory filtering.
+        fake_entries = [
+            SimpleNamespace(name="proc", path="/proc", is_dir=lambda: True, is_file=lambda: False),
+            SimpleNamespace(name="etc", path="/etc", is_dir=lambda: True, is_file=lambda: False),
+            SimpleNamespace(name="media", path="/media", is_dir=lambda: True, is_file=lambda: False),
+            SimpleNamespace(name="data", path="/data", is_dir=lambda: True, is_file=lambda: False),
+            SimpleNamespace(name=".dockerenv", path="/.dockerenv", is_dir=lambda: False, is_file=lambda: True),
+        ]
+
+        class _FakeScanCtx:
+            def __enter__(self) -> list:
+                return fake_entries
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        class _FakePosixPath:
+            def __init__(self, p: str) -> None:
+                self._p = p
+                self.name = Path(p).name
+
+            @classmethod
+            def home(cls) -> _FakePosixPath:
+                return cls("/home/user")
+
+            def expanduser(self) -> _FakePosixPath:
+                return self
+
+            def is_dir(self) -> bool:
+                return True
+
+            def resolve(self) -> _FakePosixPath:
+                return self
+
+            @property
+            def parent(self) -> _FakePosixPath:
+                return self
+
+            @property
+            def suffix(self) -> str:
+                return Path(self._p).suffix
+
+            def __str__(self) -> str:
+                return self._p
+
+        with (
+            patch("mkv_hub.ui_app.server.os.name", "posix"),
+            patch("mkv_hub.ui_app.server.Path", new=_FakePosixPath),
+            patch("mkv_hub.ui_app.server.os.scandir", return_value=_FakeScanCtx()),
+        ):
+            posix_res = list_filesystem("/", include_files=True)
+        self.assertEqual([e["name"] for e in posix_res["entries"]], ["data", "media"])
 
 
 if __name__ == "__main__":

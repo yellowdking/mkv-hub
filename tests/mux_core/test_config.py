@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from mkv_hub.contracts import AppSettings, MuxPreset
 from mkv_hub.mux_core import DEFAULT_PRESETS, ConfigStore
+from mkv_hub.mux_core.config import _default_config_path
 
 
 class ConfigStoreTest(unittest.TestCase):
@@ -85,6 +88,21 @@ class ConfigStoreTest(unittest.TestCase):
             store = ConfigStore(cfg_path)
             self.assertEqual(store.get_settings().concurrency, 1)
             self.assertEqual(store.list_presets()[0].id, "default")
+
+    def test_env_mkv_hub_config_override_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_cfg = Path(tmp) / "custom" / "config.json"
+            with patch.dict(os.environ, {"MKV_HUB_CONFIG": f"  {custom_cfg}  "}):
+                self.assertEqual(_default_config_path(), custom_cfg)
+                store = ConfigStore()
+                self.assertEqual(store.path, custom_cfg)
+                store.save_settings(AppSettings(concurrency=2))
+                self.assertTrue(custom_cfg.exists())
+
+            with patch.dict(os.environ, {"MKV_HUB_CONFIG": "   "}):
+                self.assertEqual(
+                    _default_config_path(), Path.home() / ".mkv-hub" / "config.json"
+                )
 
 
 if __name__ == "__main__":
