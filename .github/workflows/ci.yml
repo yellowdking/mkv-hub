@@ -53,3 +53,148 @@ jobs:
           python -m build
           python -m pip install --no-deps dist/*.whl
           python -c "import mkv_hub, mkv_hub.contracts, mkv_hub.sub_engine, mkv_hub.mux_core, mkv_hub.ui_app; print(mkv_hub.__version__)"
+
+  docker-smoke:
+    needs: test-and-build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t mkv-hub:ci .
+
+      - name: Run Docker container smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMP_ROOT="$(mktemp -d)"
+          mkdir -p "${TMP_ROOT}/config" "${TMP_ROOT}/media/Show" "${TMP_ROOT}/output"
+          chmod 777 "${TMP_ROOT}/config" "${TMP_ROOT}/media" "${TMP_ROOT}/media/Show" "${TMP_ROOT}/output"
+
+          cleanup() {
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+              docker logs mkv-hub-ci || true
+            fi
+            docker rm -f mkv-hub-ci >/dev/null 2>&1 || true
+            rm -rf "${TMP_ROOT}"
+          }
+          trap cleanup EXIT
+
+          docker run -d --name mkv-hub-ci \
+            -p 127.0.0.1:18080:8080 \
+            -e PUID="$(id -u)" \
+            -e PGID="$(id -g)" \
+            -v "${TMP_ROOT}/config:/config" \
+            -v "${TMP_ROOT}/media:/media" \
+            -v "${TMP_ROOT}/output:/output" \
+            mkv-hub:ci
+
+          python3 - <<'PY'
+          import json
+          import subprocess
+          import textwrap
+          import time
+          import urllib.request
+
+          BASE = "http://127.0.0.1:18080"
+
+          def req_json(method: str, path: str, payload: dict | None = None) -> tuple[int, dict]:
+              data = json.dumps(payload).encode("utf-8") if payload is not None else None
+              headers = {"Content-Type": "application/json"} if data is not None else {}
+              req = urllib.request.Request(f"{BASE}{path}", data=data, headers=headers, method=method)
+              with urllib.request.urlopen(req, timeout=5) as resp:
+                  return resp.status, json.loads(resp.read().decode("utf-8"))
+
+          for _ in range(30):
+              try:
+                  code, health = req_json("GET", "/api/health")
+                  if code == 200 and health.get("ok") is True:
+                      break
+              except Exception:
+                  time.sleep(1)
+          else:
+              raise RuntimeError("Container /api/health check timed out")
+
+          code, state = req_json("GET", "/api/state")
+          assert code == 200, code
+          tools = state["tools"]
+          assert tools["mkvmerge_available"] is True, tools
+          assert tools["status_text"] == "已就绪", tools
+
+          code, fs_res = req_json("GET", "/api/fs/list?include_files=1")
+          assert code == 200, code
+          assert fs_res["current_path"] == "/media", fs_res
+
+          gen_script = textwrap.dedent("""
+              import pathlib, struct, subprocess, tempfile
+              with tempfile.TemporaryDirectory() as d:
+                  ivf = pathlib.Path(d) / "seed.ivf"
+                  vp8 = bytes([0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A, 16, 0, 16, 0]) + b"\\x00" * 16
+                  hdr = b"DKIF" + struct.pack("<HH4sHHIIII", 0, 32, b"VP80", 16, 16, 24, 1, 1, 0)
+                  frm = struct.pack("<IQ", len(vp8), 0)
+                  ivf.write_bytes(hdr + frm + vp8)
+                  r = subprocess.run(
+                      ["mkvmerge", "-o", "/media/Show/Demo.01.mkv", str(ivf)],
+                      capture_output=True,
+                      text=True,
+                  )
+                  assert r.returncode == 0, r.stdout + r.stderr
+              ass = (
+                  "[Script Info]\\n"
+                  "ScriptType: v4.00+\\n\\n"
+                  "[V4+ Styles]\\n"
+                  "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+                  "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+                  "Alignment, MarginL, MarginR, MarginV, Encoding\\n"
+                  "Style: Default,Arial,24,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\\n\\n"
+                  "[Events]\\n"
+                  "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\\n"
+                  "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,测试简体中文字幕\\n"
+              )
+              pathlib.Path("/media/Show/Demo.01.chs.ass").write_bytes(ass.encode("gb18030"))
+          """)
+          subprocess.run(
+              ["docker", "exec", "-i", "mkv-hub-ci", "python", "-"],
+              input=gen_script,
+              text=True,
+              check=True,
+          )
+
+          code, _ = req_json("POST", "/api/settings", {"output_dir": "/output"})
+          assert code == 200, code
+
+          code, imported = req_json("POST", "/api/import", {"paths": ["/media/Show"]})
+          assert code == 200, code
+          assert len(imported["groups"]) == 1, imported
+          assert imported["groups"][0]["matched_count"] == 1, imported["groups"]
+
+          code, started = req_json("POST", "/api/queue/start", {})
+          assert code == 200, started
+
+          deadline = time.monotonic() + 30.0
+          jobs = []
+          while time.monotonic() < deadline:
+              code, q = req_json("GET", "/api/queue")
+              assert code == 200, q
+              jobs = q["queue"]
+              if jobs and all(j["status"] in {"done", "failed", "cancelled"} for j in jobs):
+                  break
+              time.sleep(0.25)
+
+          assert len(jobs) == 1, jobs
+          assert jobs[0]["status"] == "done", jobs[0]
+          out_path = jobs[0]["output_path"]
+          assert out_path.startswith("/output/"), out_path
+
+          probe_out = subprocess.check_output(
+              ["docker", "exec", "mkv-hub-ci", "mkvmerge", "-J", out_path],
+              text=True,
+          )
+          probe = json.loads(probe_out)
+          track_types = [t["type"] for t in probe["tracks"]]
+          assert "video" in track_types and "subtitles" in track_types, probe
+          print("Docker smoke passed:", out_path, track_types)
+          PY
