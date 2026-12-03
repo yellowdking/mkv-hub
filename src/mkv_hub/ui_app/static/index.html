@@ -245,6 +245,29 @@
     </div>
   </div>
 
+  <!-- 文件浏览弹窗 -->
+  <div id="fs-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card wide">
+      <div class="modal-head">
+        <span id="fs-modal-title">选择文件夹</span>
+        <button type="button" id="btn-fs-close" class="btn small">关闭</button>
+      </div>
+      <div class="modal-body fs-body">
+        <div id="fs-roots" class="fs-roots"></div>
+        <div class="input-row">
+          <button type="button" id="btn-fs-up" class="btn">上级</button>
+          <input type="text" id="fs-path-input" class="input" placeholder="路径">
+          <button type="button" id="btn-fs-go" class="btn">前往</button>
+        </div>
+        <div id="fs-list" class="fs-list"></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" id="btn-fs-cancel" class="btn">取消</button>
+        <button type="button" id="btn-fs-confirm" class="btn primary">确定</button>
+      </div>
+    </div>
+  </div>
+
   <script type="module" src="/app.js"></script>
 </body>
 </html>

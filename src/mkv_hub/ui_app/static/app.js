@@ -6,6 +6,20 @@ const state = {
   pollTimer: null,
 };
 
+const fsState = {
+  mode: "folder",
+  targetInputId: null,
+  currentPath: "",
+  parentPath: null,
+  selectedPaths: new Set(),
+};
+
+const FS_TITLES = {
+  folder: "选择文件夹",
+  files: "选择文件",
+  output_dir: "选择输出目录",
+};
+
 const TYPE_LABELS = {
   video: "视频",
   audio: "音轨",
@@ -538,7 +552,9 @@ function renderQueue() {
       actions.appendChild(btnRetry);
     }
 
-    if (job.status === "done" && job.output_path) {
+    const desktopOpenSupported =
+      state.data?.tools?.desktop_open_supported !== false;
+    if (desktopOpenSupported && job.status === "done" && job.output_path) {
       const btnOpen = document.createElement("button");
       btnOpen.type = "button";
       btnOpen.className = "btn small";
@@ -755,6 +771,133 @@ async function openPreviewModal(videoId) {
   }
 }
 
+function updateFsConfirmState() {
+  if (fsState.mode === "files") {
+    $("btn-fs-confirm").disabled = fsState.selectedPaths.size === 0;
+  } else {
+    $("btn-fs-confirm").disabled = !fsState.currentPath;
+  }
+}
+
+function renderFsRoots(roots) {
+  const box = $("fs-roots");
+  box.innerHTML = "";
+  for (const root of roots || []) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn small";
+    btn.textContent = root.name;
+    btn.addEventListener("click", () => {
+      loadFsList(root.path).catch((err) => showToast(err.message));
+    });
+    box.appendChild(btn);
+  }
+}
+
+function renderFsEntries(entries) {
+  const list = $("fs-list");
+  list.innerHTML = "";
+  if (!entries || !entries.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty-state";
+    empty.textContent = "暂无内容";
+    list.appendChild(empty);
+    updateFsConfirmState();
+    return;
+  }
+
+  for (const entry of entries) {
+    const row = document.createElement("div");
+    row.className = "fs-entry";
+
+    if (entry.is_dir) {
+      const tag = document.createElement("span");
+      tag.className = "badge";
+      tag.textContent = "目录";
+      row.appendChild(tag);
+
+      const name = document.createElement("span");
+      name.className = "fs-entry-name";
+      name.textContent = entry.name;
+      row.appendChild(name);
+
+      row.addEventListener("click", () => {
+        loadFsList(entry.path).catch((err) => showToast(err.message));
+      });
+    } else {
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.checked = fsState.selectedPaths.has(entry.path);
+      if (chk.checked) {
+        row.classList.add("selected");
+      }
+
+      const toggle = (checked) => {
+        if (checked) {
+          fsState.selectedPaths.add(entry.path);
+        } else {
+          fsState.selectedPaths.delete(entry.path);
+        }
+        chk.checked = checked;
+        row.classList.toggle("selected", checked);
+        updateFsConfirmState();
+      };
+
+      chk.addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggle(chk.checked);
+      });
+      row.addEventListener("click", () => {
+        toggle(!fsState.selectedPaths.has(entry.path));
+      });
+
+      const name = document.createElement("span");
+      name.className = "fs-entry-name";
+      name.textContent = entry.name;
+
+      row.appendChild(chk);
+      row.appendChild(name);
+    }
+
+    list.appendChild(row);
+  }
+  updateFsConfirmState();
+}
+
+async function loadFsList(pathStr = "") {
+  const includeFiles = fsState.mode === "files" ? "1" : "0";
+  const query = new URLSearchParams({ include_files: includeFiles });
+  if (pathStr) {
+    query.set("path", pathStr);
+  }
+  const res = await api(`/api/fs/list?${query.toString()}`);
+  const data = res.data;
+  fsState.currentPath = data.current_path || "";
+  fsState.parentPath = data.parent_path || null;
+  $("fs-path-input").value = fsState.currentPath;
+  $("btn-fs-up").disabled = !fsState.parentPath;
+  renderFsRoots(data.roots || []);
+  renderFsEntries(data.entries || []);
+}
+
+async function openFsModal({ mode = "folder", targetInputId = null } = {}) {
+  fsState.mode = mode;
+  fsState.targetInputId = targetInputId;
+  fsState.selectedPaths = new Set();
+  $("fs-modal-title").textContent = FS_TITLES[mode] || "选择文件夹";
+  const initialPath = targetInputId ? $(targetInputId).value.trim() : "";
+  try {
+    await loadFsList(initialPath);
+  } catch {
+    await loadFsList("");
+  }
+  $("fs-modal").classList.remove("hidden");
+}
+
+function closeFsModal() {
+  $("fs-modal").classList.add("hidden");
+}
+
 async function startMux(confirmedOverwrite = false) {
   try {
     const res = await api("/api/queue/start", "POST", {
@@ -793,7 +936,7 @@ function bindEvents() {
       if (res.data.supported && res.data.state) {
         applyState(res.data.state);
       } else if (!res.data.supported) {
-        $("input-import-path").focus();
+        await openFsModal({ mode: "files" });
       }
     } catch (err) {
       showToast(err.message);
@@ -806,7 +949,7 @@ function bindEvents() {
       if (res.data.supported && res.data.state) {
         applyState(res.data.state);
       } else if (!res.data.supported) {
-        $("input-import-path").focus();
+        await openFsModal({ mode: "folder" });
       }
     } catch (err) {
       showToast(err.message);
@@ -1020,6 +1163,11 @@ function bindEvents() {
       const res = await api("/api/dialog/output_dir", "POST", {});
       if (res.data.supported && res.data.path) {
         $("preset-output-dir").value = res.data.path;
+      } else if (!res.data.supported) {
+        await openFsModal({
+          mode: "output_dir",
+          targetInputId: "preset-output-dir",
+        });
       }
     } catch (err) {
       showToast(err.message);
@@ -1031,6 +1179,57 @@ function bindEvents() {
       const res = await api("/api/dialog/output_dir", "POST", {});
       if (res.data.supported && res.data.path) {
         $("set-output-dir").value = res.data.path;
+      } else if (!res.data.supported) {
+        await openFsModal({
+          mode: "output_dir",
+          targetInputId: "set-output-dir",
+        });
+      }
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("btn-fs-close").addEventListener("click", closeFsModal);
+  $("btn-fs-cancel").addEventListener("click", closeFsModal);
+  $("btn-fs-up").addEventListener("click", () => {
+    if (fsState.parentPath) {
+      loadFsList(fsState.parentPath).catch((err) => showToast(err.message));
+    }
+  });
+  $("btn-fs-go").addEventListener("click", () => {
+    const p = $("fs-path-input").value.trim();
+    if (p) {
+      loadFsList(p).catch((err) => showToast(err.message));
+    }
+  });
+  $("fs-path-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      $("btn-fs-go").click();
+    }
+  });
+  $("btn-fs-confirm").addEventListener("click", async () => {
+    try {
+      if (fsState.mode === "files") {
+        if (!fsState.selectedPaths.size) return;
+        const res = await api("/api/import", "POST", {
+          paths: Array.from(fsState.selectedPaths),
+        });
+        closeFsModal();
+        applyState(res.data);
+      } else if (fsState.mode === "folder") {
+        if (!fsState.currentPath) return;
+        const res = await api("/api/import", "POST", {
+          paths: [fsState.currentPath],
+        });
+        closeFsModal();
+        applyState(res.data);
+      } else if (fsState.mode === "output_dir") {
+        if (!fsState.currentPath) return;
+        if (fsState.targetInputId) {
+          $(fsState.targetInputId).value = fsState.currentPath;
+        }
+        closeFsModal();
       }
     } catch (err) {
       showToast(err.message);
