@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
+import socket
 import subprocess
 import sys
 from functools import partial
@@ -14,9 +15,27 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
-from mkv_hub.ui_app.state import AppService
+from mkv_hub.contracts import SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS
+from mkv_hub.ui_app.state import AppService, is_desktop_open_supported
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+_MEDIA_EXTENSIONS: frozenset[str] = VIDEO_EXTENSIONS | SUBTITLE_EXTENSIONS
+_POSIX_ROOT_SKIP: frozenset[str] = frozenset(
+    {
+        "proc",
+        "sys",
+        "dev",
+        "run",
+        "boot",
+        "etc",
+        "lib",
+        "lib64",
+        "bin",
+        "sbin",
+        "usr",
+        "var",
+    }
+)
 
 
 class DialogHandlers:
@@ -35,6 +54,8 @@ class DialogHandlers:
 
 
 def _open_directory(path_str: str) -> None:
+    if not is_desktop_open_supported():
+        raise RuntimeError("当前环境不支持打开目录")
     target = Path(path_str)
     if target.is_file():
         target = target.parent
@@ -46,6 +67,113 @@ def _open_directory(path_str: str) -> None:
         subprocess.Popen(["open", str(target)])
     else:
         subprocess.Popen(["xdg-open", str(target)])
+
+
+def _default_browse_dir() -> Path:
+    candidates: list[Path] = []
+    env_media = os.environ.get("MKV_HUB_MEDIA_DIR", "").strip()
+    if env_media:
+        candidates.append(Path(env_media))
+    if os.name != "nt":
+        candidates.extend([Path("/media"), Path("/data")])
+    candidates.append(Path.home())
+    for cand in candidates:
+        try:
+            if cand.is_dir():
+                return cand.resolve()
+        except OSError:
+            continue
+    return Path.cwd().resolve()
+
+
+def _browse_roots() -> list[dict[str, str]]:
+    roots: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def add_root(name: str, p: Path) -> None:
+        try:
+            if not p.is_dir():
+                return
+            resolved = str(p.resolve())
+        except OSError:
+            return
+        if resolved in seen:
+            return
+        seen.add(resolved)
+        roots.append({"name": name, "path": resolved})
+
+    env_media = os.environ.get("MKV_HUB_MEDIA_DIR", "").strip()
+    if env_media:
+        p = Path(env_media)
+        add_root(p.name or str(p), p)
+    if os.name != "nt":
+        add_root("media", Path("/media"))
+        add_root("data", Path("/data"))
+        home = Path.home()
+        add_root(home.name or "home", home)
+        add_root("/", Path("/"))
+    else:
+        home = Path.home()
+        add_root(home.name or "home", home)
+        listdrives = getattr(os, "listdrives", None)
+        drives = (
+            listdrives()
+            if callable(listdrives)
+            else [
+                f"{c}:\\"
+                for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                if os.path.exists(f"{c}:\\")
+            ]
+        )
+        for drv in drives:
+            add_root(drv.rstrip("\\"), Path(drv))
+    return roots
+
+
+def list_filesystem(
+    path_str: str | None = None, *, include_files: bool = False
+) -> dict[str, Any]:
+    """List server directories and optional media/subtitle files for web file browsing."""
+    if path_str and path_str.strip():
+        target = Path(path_str.strip()).expanduser()
+        if not target.is_dir():
+            raise FileNotFoundError("目录不存在")
+        target = target.resolve()
+    else:
+        target = _default_browse_dir()
+
+    is_posix_root = os.name != "nt" and str(target) == "/"
+    dirs: list[dict[str, Any]] = []
+    files: list[dict[str, Any]] = []
+
+    with os.scandir(target) as it:
+        for entry in it:
+            name = entry.name
+            if name.startswith("."):
+                continue
+            if is_posix_root and name in _POSIX_ROOT_SKIP:
+                continue
+            try:
+                if entry.is_dir():
+                    dirs.append({"name": name, "path": entry.path, "is_dir": True})
+                elif include_files and entry.is_file():
+                    if Path(name).suffix.lower() in _MEDIA_EXTENSIONS:
+                        files.append(
+                            {"name": name, "path": entry.path, "is_dir": False}
+                        )
+            except OSError:
+                continue
+
+    dirs.sort(key=lambda item: (item["name"].lower(), item["name"]))
+    files.sort(key=lambda item: (item["name"].lower(), item["name"]))
+
+    parent_path = str(target.parent) if target.parent != target else None
+    return {
+        "current_path": str(target),
+        "parent_path": parent_path,
+        "roots": _browse_roots(),
+        "entries": dirs + files,
+    }
 
 
 class MkvHubRequestHandler(BaseHTTPRequestHandler):
@@ -156,8 +284,21 @@ class MkvHubRequestHandler(BaseHTTPRequestHandler):
                     return
                 preview = self._service.get_episode_preview(video_id)
                 self._send_json(HTTPStatus.OK, preview)
+            elif path == "/api/fs/list":
+                qs = parse_qs(parsed.query)
+                req_path = (qs.get("path") or [""])[0]
+                include_files_raw = (qs.get("include_files") or ["0"])[0].strip().lower()
+                include_files = include_files_raw in ("1", "true", "yes")
+                self._send_json(
+                    HTTPStatus.OK,
+                    list_filesystem(req_path or None, include_files=include_files),
+                )
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "接口不存在"})
+        except FileNotFoundError as exc:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+        except PermissionError:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "无权访问该目录"})
         except KeyError as exc:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc.args[0])})
         except ValueError as exc:
@@ -316,6 +457,10 @@ class MkvHubRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "接口不存在"})
 
 
+class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
 def create_http_server(
     service: AppService,
     *,
@@ -331,4 +476,5 @@ def create_http_server(
         dialogs=dialogs,
         static_dir=static_dir,
     )
-    return ThreadingHTTPServer((host, port), handler_cls)
+    server_cls = _IPv6ThreadingHTTPServer if ":" in host else ThreadingHTTPServer
+    return server_cls((host, port), handler_cls)

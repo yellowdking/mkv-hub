@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import os
+import shutil
+import sys
 import threading
 import uuid
 from dataclasses import asdict
@@ -56,6 +58,20 @@ def _valid_priority_key(value: Any) -> str:
     if isinstance(value, str) and value in DEFAULT_PRIORITY_PRESETS:
         return value
     return "简日优先"
+
+
+def is_desktop_open_supported() -> bool:
+    """Return False in containers or headless Linux environments without GUI/xdg-open."""
+    if os.environ.get("MKV_HUB_CONTAINER", "").strip() == "1":
+        return False
+    if sys.platform.startswith("linux"):
+        has_display = bool(
+            os.environ.get("DISPLAY", "").strip()
+            or os.environ.get("WAYLAND_DISPLAY", "").strip()
+        )
+        if not has_display and shutil.which("xdg-open") is None:
+            return False
+    return True
 
 
 class AppService:
@@ -762,6 +778,7 @@ class AppService:
             "mkvmerge_path": status.mkvmerge_path,
             "ffmpeg_available": status.ffmpeg_available,
             "ffmpeg_path": status.ffmpeg_path,
+            "desktop_open_supported": is_desktop_open_supported(),
             "status_text": "已就绪" if status.mkvmerge_available else "缺少 mkvmerge",
         }
 

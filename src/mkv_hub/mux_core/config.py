@@ -91,6 +91,9 @@ def _clone_settings(settings: AppSettings) -> AppSettings:
 
 
 def _default_config_path() -> Path:
+    env_path = os.environ.get("MKV_HUB_CONFIG", "").strip()
+    if env_path:
+        return Path(env_path)
     return Path.home() / ".mkv-hub" / "config.json"
 
 
