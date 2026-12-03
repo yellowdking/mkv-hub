@@ -30,6 +30,27 @@ mkv-hub
 python -m mkv_hub.ui_app.main --web
 ```
 
+## Docker
+
+```bash
+docker run -d \
+  --name mkv-hub \
+  -p 8080:8080 \
+  -v ./config:/config \
+  -v ./media:/media \
+  -v ./output:/output \
+  -e TZ=Asia/Shanghai \
+  bbplin/mkv-hub:latest
+```
+
+或使用 `docker compose`：
+
+```bash
+docker compose up -d
+```
+
+服务端口 `8080`，容器目录 `/config`、`/media`、`/output`。
+
 ## 测试与检查
 
 ```bash
