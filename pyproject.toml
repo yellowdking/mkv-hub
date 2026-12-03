@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mkv-hub"
+version = "0.1.0"
+description = "Batch MKV remuxing and subtitle matching workbench"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+desktop = [
+    "pywebview>=6.0",
+]
+dev = [
+    "pytest>=8.0",
+    "pyinstaller>=6.0",
+]
+
+[project.scripts]
+mkv-hub = "mkv_hub.ui_app.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"mkv_hub.ui_app" = ["static/*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
