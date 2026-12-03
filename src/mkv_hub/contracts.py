@@ -398,6 +398,7 @@ class MuxJob:
     status: JobStatus = "waiting"
     progress: int = 0
     output_path: str = ""
+    error_message: str = ""
 
 
 @runtime_checkable
