@@ -157,23 +157,42 @@ class ParserTest(unittest.TestCase):
                 self.assertEqual(key_dir.episode, "01")
 
     def test_filename_language_hints_and_similarity(self) -> None:
-        self.assertEqual(extract_filename_language_hint("ep01.scjp.ass"), "简日")
-        self.assertEqual(extract_filename_language_hint("ep01.中日.ass"), "简日")
-        self.assertEqual(extract_filename_language_hint("ep01.cn&jp.ass"), "简日")
-        self.assertEqual(extract_filename_language_hint("ep01.tcjp.ass"), "繁日")
-        self.assertEqual(extract_filename_language_hint("ep01.中英.ass"), "简英")
-        self.assertEqual(extract_filename_language_hint("ep01.chs&eng.ass"), "简英")
-        self.assertEqual(extract_filename_language_hint("ep01.sc&en.ass"), "简英")
-        self.assertEqual(extract_filename_language_hint("ep01.cht&eng.ass"), "繁英")
-        self.assertEqual(extract_filename_language_hint("ep01.tc&en.ass"), "繁英")
-        self.assertEqual(extract_filename_language_hint("ep01.中韩.ass"), "双语")
-        self.assertEqual(extract_filename_language_hint("ep01.简韩.ass"), "双语")
-        self.assertEqual(extract_filename_language_hint("ep01.繁韩.ass"), "双语")
-        self.assertEqual(extract_filename_language_hint("ep01.chs&kor.ass"), "双语")
+        for bi_name in (
+            "ep01.scjp.ass",
+            "ep01.中日.ass",
+            "ep01.cn&jp.ass",
+            "ep01.tcjp.ass",
+            "ep01.中英.ass",
+            "ep01.chs&eng.ass",
+            "ep01.chs.eng.ass",
+            "ep01.sc&en.ass",
+            "ep01.cht&eng.ass",
+            "ep01.tc&en.ass",
+            "ep01.简日.ass",
+            "ep01.繁日.ass",
+            "ep01.简英.ass",
+            "ep01.繁英.ass",
+            "ep01.中韩.ass",
+            "ep01.简韩.ass",
+            "ep01.繁韩.ass",
+            "ep01.chs&kor.ass",
+            "ep01.bilingual.ass",
+            "ep01.dual.ass",
+            "ep01.双语.ass",
+        ):
+            with self.subTest(bi_name=bi_name):
+                self.assertEqual(extract_filename_language_hint(bi_name), "双语")
         self.assertEqual(extract_filename_language_hint("ep01.chs.ass"), "简体")
         self.assertEqual(extract_filename_language_hint("ep01.cht.ass"), "繁体")
         self.assertEqual(extract_filename_language_hint("ep01.signs.ass"), "特效")
         self.assertEqual(extract_filename_language_hint("ep01.eng.srt"), "英语")
+        self.assertEqual(extract_filename_language_hint("ep01.yue.ass"), "粤语")
+        self.assertEqual(extract_filename_language_hint("ep01.cantonese.srt"), "粤语")
+        self.assertEqual(extract_filename_language_hint("ep01.spa.srt"), "西班牙语")
+        self.assertEqual(extract_filename_language_hint("ep01.spanish.srt"), "西班牙语")
+        self.assertEqual(extract_filename_language_hint("ep01.fra.srt"), "法语")
+        self.assertEqual(extract_filename_language_hint("ep01.deu.srt"), "德语")
+        self.assertEqual(extract_filename_language_hint("ep01.rus.srt"), "俄语")
         self.assertIsNone(extract_filename_language_hint("ep01.ass"))
 
         self.assertGreater(

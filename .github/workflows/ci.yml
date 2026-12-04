@@ -191,7 +191,14 @@ jobs:
           assert state["settings"]["input_dir"] == "/media", state["settings"]
           assert state["settings"]["output_dir"] == "/output", state["settings"]
           assert "双语优先" in state.get("priority_keys", []), state
+          assert "原样保留" in state.get("priority_keys", []), state
+          for legacy_label in ("简英", "简日", "繁英", "繁日", "简英优先", "简日优先", "繁日优先", "繁英优先"):
+              assert legacy_label not in state.get("priority_keys", []), state["priority_keys"]
+              assert legacy_label not in state.get("language_labels", []), state["language_labels"]
           assert state["settings"].get("default_priority_key") == "双语优先", state["settings"]
+          assert state["settings"].get("keep_original_subs") is True, state["settings"]
+          assert state["settings"].get("attach_fonts") is False, state["settings"]
+          assert state["settings"].get("drop_compat_audio") is False, state["settings"]
 
           code, bad_unlock_res = req_json(
               "POST",
@@ -294,35 +301,112 @@ jobs:
               )
               (show_dir / "Demo.01.chs.eng.ass").write_bytes(ass.encode("gb18030"))
 
+              def crc32_mpeg(data: bytes) -> int:
+                  crc = 0xFFFFFFFF
+                  for b in data:
+                      crc ^= b << 24
+                      for _ in range(8):
+                          crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF if (crc & 0x80000000) else ((crc << 1) & 0xFFFFFFFF)
+                  return crc
+
+              def ts_pkt(pid: int, payload: bytes, pusi: bool = True, cc: int = 0) -> bytes:
+                  hdr = bytes([0x47, (0x40 if pusi else 0x00) | ((pid >> 8) & 0x1F), pid & 0xFF, 0x10 | (cc & 0x0F)])
+                  return struct.pack(">I", 0) + hdr + payload + (bytes([0xFF]) * max(0, 184 - len(payload)))
+
+              def pes_pkt(pid: int, stream_id: int, pts: int, data: bytes, cc: int) -> bytes:
+                  pts_bytes = bytes([
+                      0x21 | (((pts >> 30) & 0x07) << 1),
+                      (pts >> 22) & 0xFF,
+                      0x01 | (((pts >> 15) & 0x7F) << 1),
+                      (pts >> 7) & 0xFF,
+                      0x01 | ((pts & 0x7F) << 1),
+                  ])
+                  plen = 0 if (0xE0 <= stream_id <= 0xEF) else (len(data) + 8)
+                  full = bytes([0x00, 0x00, 0x01, stream_id]) + struct.pack(">H", plen) + bytes([0x80, 0x80, 0x05]) + pts_bytes + data
+                  out, pos, first = bytearray(), 0, True
+                  while pos < len(full):
+                      chunk = full[pos:pos + 184]
+                      pos += len(chunk)
+                      stuff = 184 - len(chunk)
+                      af = b"" if stuff == 0 else (bytes([0]) if stuff == 1 else bytes([stuff - 1, 0]) + (bytes([0xFF]) * (stuff - 2)))
+                      hdr = bytes([0x47, (0x40 if first else 0x00) | ((pid >> 8) & 0x1F), pid & 0xFF, (0x10 if stuff == 0 else 0x30) | (cc & 0x0F)])
+                      out += struct.pack(">I", 0) + hdr + af + chunk
+                      first, cc = False, (cc + 1) & 0x0F
+                  return bytes(out)
+
+              def build_bdav_m2ts() -> bytes:
+                  lpcm_frame = struct.pack(">HBB", 960, 0x31, 0x40) + bytes(960)
+                  pat_body = bytes([0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xE1, 0x00])
+                  pat_full = bytes([0]) + pat_body + struct.pack(">I", crc32_mpeg(pat_body))
+                  reg_hdmv = bytes([0x05, 0x04]) + b"HDMV"
+                  lang_desc = bytes([0x0A, 0x04]) + b"spa" + bytes([0])
+                  pmt_rest = (
+                      bytes([0x00, 0x01, 0xC1, 0x00, 0x00, 0xF0, 0x11, 0xF0, len(reg_hdmv)])
+                      + reg_hdmv
+                      + bytes([0x02, 0xF0, 0x11, 0xF0, 0x00])
+                      + bytes([0x80, 0xF1, 0x00, 0xF0, len(lang_desc)])
+                      + lang_desc
+                  )
+                  pmt_body = bytes([0x02, 0xB0, len(pmt_rest) + 4]) + pmt_rest
+                  pmt_full = bytes([0]) + pmt_body + struct.pack(">I", crc32_mpeg(pmt_body))
+                  mp2v = (
+                      bytes([0, 0, 1, 0xB3, 0x78, 0x04, 0x38, 0x31, 0xFF, 0xFF, 0xE0, 0x18])
+                      + bytes([0, 0, 1, 0xB5, 0x14, 0x8A, 0x00, 0x01, 0x00, 0x00])
+                      + bytes([0, 0, 1, 0xB8, 0x00, 0x08, 0x00, 0x00])
+                      + bytes([0, 0, 1, 0x00, 0x00, 0x0F, 0xFF, 0xF8])
+                      + bytes([0, 0, 1, 0x01, 0x0A])
+                      + bytes(32)
+                      + bytes([0, 0, 1, 0xB7])
+                  )
+                  buf = bytearray()
+                  for idx in range(15):
+                      buf += ts_pkt(0x0000, pat_full, True, idx)
+                      buf += ts_pkt(0x0100, pmt_full, True, idx)
+                      buf += pes_pkt(0x1011, 0xE0, 90000 + idx * 3750, mp2v, (idx * 2) & 0x0F)
+                      buf += pes_pkt(0x1100, 0xBD, 90000 + idx * 450, lpcm_frame, (idx * 6) & 0x0F)
+                  return bytes(buf)
+
               def make_mpls(clip_name: str, duration_sec: int, chapters: int) -> bytes:
                   in_t = 45000
                   out_t = in_t + duration_sec * 45000
+                  stn_hdr = bytes([0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+                  stn_body = (
+                      stn_hdr
+                      + bytes([9, 1, 0x10, 0x11, 0, 0, 0, 0, 0, 0, 5, 0x02, 0x61, 0, 0, 0])
+                      + bytes([9, 1, 0x11, 0x00, 0, 0, 0, 0, 0, 0, 5, 0x80, 0x31])
+                      + b"spa"
+                  )
+                  stn_table = struct.pack(">H", len(stn_body)) + stn_body
                   item_body = (
                       clip_name.encode("ascii")[:5].ljust(5, b"0")
                       + b"M2TS"
-                      + b"\\x00" * 3
+                      + bytes([0x00, 0x01, 0x00])
                       + struct.pack(">II", in_t, out_t)
-                      + b"\\x00" * 12
+                      + bytes(12)
+                      + stn_table
                   )
                   play_item = struct.pack(">H", len(item_body)) + item_body
                   pl_section = struct.pack(">IHHH", 6 + len(play_item), 0, 1, 0) + play_item
-                  marks = (b"\\x00\\x01" + b"\\x00" * 12) * chapters
+                  marks = (bytes([0x00, 0x01, 0x00, 0x00]) + struct.pack(">IHI", in_t, 0xFFFF, 0)) * chapters
                   pm_section = struct.pack(">IH", 2 + len(marks), chapters) + marks
-                  pl_start = 40
+                  app_info = struct.pack(">I", 14) + bytes([0x00, 0x01]) + bytes(12)
+                  pl_start = 40 + len(app_info)
                   pm_start = pl_start + len(pl_section)
-                  hdr = b"MPLS0200" + struct.pack(">III", pl_start, pm_start, 0) + b"\\x00" * 20
+                  hdr = b"MPLS0200" + struct.pack(">III", pl_start, pm_start, 0) + bytes(20) + app_info
                   return hdr + pl_section + pm_section
 
               disc_dir = pathlib.Path("/media/Test.Movie.2026.1080p.Blu-ray.AVC-Group")
-              playlist_dir = disc_dir / "BDMV" / "PLAYLIST"
-              stream_dir = disc_dir / "BDMV" / "STREAM"
-              backup_pl_dir = disc_dir / "BDMV" / "BACKUP" / "PLAYLIST"
+              bdmv_dir = disc_dir / "BDMV"
+              playlist_dir = bdmv_dir / "PLAYLIST"
+              stream_dir = bdmv_dir / "STREAM"
+              backup_pl_dir = bdmv_dir / "BACKUP" / "PLAYLIST"
               playlist_dir.mkdir(parents=True, exist_ok=True)
               stream_dir.mkdir(parents=True, exist_ok=True)
               backup_pl_dir.mkdir(parents=True, exist_ok=True)
+              (bdmv_dir / "index.bdmv").write_bytes(b"INDX0200" + bytes(32))
 
-              (stream_dir / "00000.m2ts").write_bytes(b"\\x00\\x00\\x00\\x00\\x47" + b"\\x00" * (3 * 1024 * 1024 - 5))
-              (stream_dir / "00099.m2ts").write_bytes(b"\\x00\\x00\\x00\\x00\\x47" + b"\\x00" * 1019)
+              (stream_dir / "00000.m2ts").write_bytes(build_bdav_m2ts())
+              (stream_dir / "00099.m2ts").write_bytes(bytes([0, 0, 0, 0, 0x47]) + bytes(1019))
 
               main_mpls = make_mpls("00000", 5400, 12)
               menu_mpls = make_mpls("00099", 5, 0)
@@ -434,6 +518,12 @@ jobs:
           assert len(playlists) == 1 and playlists[0]["playlist_name"] == "00001.mpls", playlists
           assert bdmv_plan["output_dir"] == "/output", bdmv_plan
           assert bdmv_plan["output_filename"] == "Test.Movie.2026.1080p.Blu-ray.AVC-Group.mkv", bdmv_plan
+          bdmv_videos = [t for t in bdmv_plan["tracks"] if t["track_type"] == "video"]
+          bdmv_audios = [t for t in bdmv_plan["tracks"] if t["track_type"] == "audio"]
+          assert len(bdmv_videos) == 1 and bdmv_videos[0]["is_default"] is True, bdmv_videos
+          assert len(bdmv_audios) >= 1 and bdmv_audios[0]["is_default"] is True, bdmv_audios
+          assert bdmv_audios[0]["language_label"] == "西班牙语", bdmv_audios
+          assert all(t["track_name"] == "" for t in bdmv_plan["tracks"]), bdmv_plan["tracks"]
           print("Docker smoke passed:", out_path, bdmv_plan["output_filename"], track_types)
           PY
           SMOKE

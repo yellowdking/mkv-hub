@@ -37,6 +37,11 @@ FORBIDDEN_UI_TERMS: tuple[str, ...] = (
     "推荐",
     "说明：",
     "提示：",
+    "过滤兼容音轨",
+    "简英",
+    "简日",
+    "繁英",
+    "繁日",
 )
 
 REQUIRED_CORE_LABELS: tuple[str, ...] = (
@@ -58,7 +63,6 @@ REQUIRED_CORE_LABELS: tuple[str, ...] = (
     "退出",
     "访问密码",
     "BDInfo",
-    "过滤兼容音轨",
     "检索目录",
     "输出目录",
     "MakeMKV 密钥",
@@ -143,8 +147,18 @@ class MinimalistCopyComplianceTest(unittest.TestCase):
 
     def test_required_minimalist_labels_present(self) -> None:
         html_text = (UI_STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        css_text = (UI_STATIC_DIR / "styles.css").read_text(encoding="utf-8")
         for label in REQUIRED_CORE_LABELS:
             self.assertIn(label, html_text, f"Missing required label: {label}")
+        self.assertNotIn("chk-drop-compat", html_text)
+        self.assertNotIn("set-drop-compat", html_text)
+        self.assertIn('id="splitter-main"', html_text)
+        self.assertIn('id="splitter-left"', html_text)
+        self.assertIn('id="btn-collapse-sidebar"', html_text)
+        self.assertIn('id="btn-expand-sidebar"', html_text)
+        self.assertEqual(html_text.count('class="section-resizer"'), 3)
+        self.assertIn("flex-shrink: 0;", css_text)
+        self.assertIn("table-layout: fixed;", css_text)
 
 
 if __name__ == "__main__":

@@ -111,7 +111,7 @@ class AnalyzerTest(unittest.TestCase):
 
     def test_3d_bilingual_detection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            # Dimension 1: Same timestamp dual lines (<= 200ms tolerance) -> 繁日
+            # Dimension 1: Same timestamp dual lines (<= 200ms tolerance) -> 双语 (zh-Hant)
             p_dim1 = Path(tmp) / "dim1.ass"
             p_dim1.write_text(
                 _ass_doc(
@@ -127,10 +127,11 @@ class AnalyzerTest(unittest.TestCase):
             )
             r1 = analyze_subtitle(str(p_dim1))
             self.assertTrue(r1.is_bilingual)
-            self.assertEqual(r1.language_label, "繁日")
+            self.assertEqual(r1.language_label, "双语")
             self.assertEqual(r1.bcp47, "zh-Hant")
+            self.assertEqual(r1.iso639_2, "chi")
 
-            # Dimension 2: In-line \N bilingual -> 简英
+            # Dimension 2: In-line \N bilingual -> 双语 (zh-Hans)
             p_dim2 = Path(tmp) / "dim2.ass"
             p_dim2.write_text(
                 _ass_doc(
@@ -144,10 +145,11 @@ class AnalyzerTest(unittest.TestCase):
             )
             r2 = analyze_subtitle(str(p_dim2))
             self.assertTrue(r2.is_bilingual)
-            self.assertEqual(r2.language_label, "简英")
+            self.assertEqual(r2.language_label, "双语")
             self.assertEqual(r2.bcp47, "zh-Hans")
+            self.assertEqual(r2.iso639_2, "chi")
 
-            # Dimension 3: Dual Style in ASS [Events] -> 简日
+            # Dimension 3: Dual Style in ASS [Events] -> 双语 (zh-Hans)
             p_dim3 = Path(tmp) / "dim3.ass"
             p_dim3.write_text(
                 _ass_doc(
@@ -166,7 +168,9 @@ class AnalyzerTest(unittest.TestCase):
             )
             r3 = analyze_subtitle(str(p_dim3))
             self.assertTrue(r3.is_bilingual)
-            self.assertEqual(r3.language_label, "简日")
+            self.assertEqual(r3.language_label, "双语")
+            self.assertEqual(r3.bcp47, "zh-Hans")
+            self.assertEqual(r3.iso639_2, "chi")
 
     def test_effects_only_and_referenced_fonts_and_idx_sup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -209,6 +213,13 @@ class AnalyzerTest(unittest.TestCase):
             r_sup = analyze_subtitle(str(p_sup))
             self.assertEqual(r_sup.language_label, "日语")
             self.assertEqual(r_sup.warnings, [])
+
+            p_sup_tc = Path(tmp) / "movie.tcjp.sup"
+            p_sup_tc.write_bytes(b"PG\x00\x00\x00\x01")
+            r_sup_tc = analyze_subtitle(str(p_sup_tc))
+            self.assertEqual(r_sup_tc.language_label, "双语")
+            self.assertTrue(r_sup_tc.is_bilingual)
+            self.assertEqual(r_sup_tc.bcp47, "zh-Hant")
 
             p_idx = Path(tmp) / "movie.idx"
             p_idx.write_text("# VobSub index file\nsize: 1920x1080\nid: en, index: 0\n", encoding="utf-8")

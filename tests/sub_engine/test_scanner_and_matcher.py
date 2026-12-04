@@ -284,7 +284,7 @@ class ScannerAndMatcherTest(unittest.TestCase):
 
             self.assertEqual(by_sub["[VCB-Studio] ShowCross [02].scjp.ass"].status, "confirmed")
             self.assertTrue(by_sub["[VCB-Studio] ShowCross [02].scjp.ass"].recommended_enabled)
-            self.assertEqual(by_sub["[VCB-Studio] ShowCross [02].scjp.ass"].analysis.language_label, "简日")
+            self.assertEqual(by_sub["[VCB-Studio] ShowCross [02].scjp.ass"].analysis.language_label, "双语")
 
             self.assertFalse(by_sub["ShowCross 第02话.idx"].recommended_enabled)
             self.assertIn("companion_missing", by_sub["ShowCross 第02话.idx"].analysis.warnings)

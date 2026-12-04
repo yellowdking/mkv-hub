@@ -275,6 +275,9 @@ class UiAppApiAndStateTest(unittest.TestCase):
             any(t["filename"] == "bonus_track.srt" and t["enabled"] for t in plan1["tracks"])
         )
 
+        # Without BDInfo or manual override, PlannedTrack.track_name defaults to "".
+        self.assertTrue(all(t["track_name"] == "" for t in plan1["tracks"]))
+
         # Override track_name on external sub 1, and language_label on embedded audio 1.
         ext_sub1 = next(
             t for t in plan1["tracks"] if t["source"] == "external" and t["filename"].endswith(".ass")
@@ -289,6 +292,7 @@ class UiAppApiAndStateTest(unittest.TestCase):
                 "video_id": vid1,
                 "output_name": "Ep01_Custom",
                 "keep_original_subs": True,
+                "attach_fonts": True,
                 "track": {
                     "track_key": ext_sub1["track_key"],
                     "track_name": "简体中文",
@@ -304,7 +308,7 @@ class UiAppApiAndStateTest(unittest.TestCase):
                 "video_id": vid1,
                 "track": {
                     "track_key": emb_audio1["track_key"],
-                    "language_label": "简日",
+                    "language_label": "双语",
                     "track_name": "日语原声",
                 },
             },
@@ -349,7 +353,7 @@ class UiAppApiAndStateTest(unittest.TestCase):
             if t["source"] == "embedded" and t["track_type"] == "audio"
         )
         self.assertEqual(synced_ext2["track_name"], "简体中文")
-        self.assertEqual(synced_audio2["language_label"], "简日")
+        self.assertEqual(synced_audio2["language_label"], "双语")
         self.assertEqual(synced_audio2["track_name"], "日语原声")
 
         # Subsequent episode override (output_name) on episode 2 preserves synced track overrides.
@@ -368,7 +372,7 @@ class UiAppApiAndStateTest(unittest.TestCase):
             t for t in plan2_after["tracks"] if t["track_key"] == synced_audio2["track_key"]
         )
         self.assertEqual(ext2_after["track_name"], "简体中文")
-        self.assertEqual(audio2_after["language_label"], "简日")
+        self.assertEqual(audio2_after["language_label"], "双语")
         self.assertEqual(audio2_after["track_name"], "日语原声")
         self.assertIn("Arial", plan2_after["missing_fonts"])
 
@@ -1002,14 +1006,24 @@ class UiAppApiAndStateTest(unittest.TestCase):
             "POST", "/api/import", {"paths": [str(self.media_dir)]}
         )
         self.assertEqual(status, 200)
+        self.assertIn("双语", state["language_labels"])
+        for removed_lang in ("简日", "简英", "繁日", "繁英"):
+            self.assertNotIn(removed_lang, state["language_labels"])
+        self.assertEqual(
+            state["priority_keys"],
+            ["双语优先", "简体优先", "繁体优先", "原样保留"],
+        )
         vid1 = state["groups"][0]["videos"][0]["id"]
+        self.assertTrue(
+            all(t["track_name"] == "" for t in state["plans_by_video"][vid1]["tracks"])
+        )
 
         bdinfo_raw = (
             "Disc Title: Demo BluRay Vol 1\n"
             "AUDIO:\n"
             "Codec                           Language        Bitrate         Description\n"
             "-----                           --------        -------         -----------\n"
-            "DTS-HD Master Audio             Japanese        2100 kbps       2.0 / 48 kHz / 24-bit\n"
+            "DTS-HD Master Audio             Japanese        2100 kbps       5.1 / 48 kHz / 24-bit\n"
             "SUBTITLES:\n"
             "Codec                           Language        Bitrate         Description\n"
             "-----                           --------        -------         -----------\n"
@@ -1026,9 +1040,13 @@ class UiAppApiAndStateTest(unittest.TestCase):
         emb_audio = next(
             t for t in plan1["tracks"] if t["source"] == "embedded" and t["track_type"] == "audio"
         )
+        emb_sub = next(
+            t for t in plan1["tracks"] if t["source"] == "embedded" and t["track_type"] == "subtitle"
+        )
         self.assertEqual(emb_audio["language_label"], "日语")
-        self.assertIn("DTS-HD", emb_audio["track_name"])
+        self.assertEqual(emb_audio["track_name"], "DTS-HD.MA.5.1")
         self.assertTrue(emb_audio["codec_label"])
+        self.assertEqual(emb_sub["track_name"], "Commentary")
 
         # Track reordering via track_order.
         reversed_keys = [t["track_key"] for t in reversed(plan1["tracks"])]
