@@ -81,7 +81,7 @@ jobs:
               docker logs mkv-hub-ci || true
             fi
             docker rm -f mkv-hub-ci >/dev/null 2>&1 || true
-            rm -rf "$SMOKE_DIR"
+            sudo rm -rf "$SMOKE_DIR" >/dev/null 2>&1 || rm -rf "$SMOKE_DIR" >/dev/null 2>&1 || true
           }
           trap cleanup EXIT
 
