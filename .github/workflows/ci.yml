@@ -192,10 +192,18 @@ jobs:
           assert default_presets and default_presets[0]["name"] == "双语优先", state["presets"]
           assert state["settings"]["input_dir"] == "/output", state["settings"]
 
+          code, bad_unlock_res = req_json(
+              "POST",
+              "/api/makemkv/key",
+              {"action": "unlock", "passcode": "invalid-pass"},
+              allow_error=True,
+          )
+          assert code == 400, (code, bad_unlock_res)
+
           code, bad_key_res = req_json(
               "POST",
               "/api/makemkv/key",
-              {"key": "invalid-pass"},
+              {"action": "set", "key": "invalid-key"},
               allow_error=True,
           )
           assert code == 400, (code, bad_key_res)
@@ -203,17 +211,34 @@ jobs:
           code, ok_key_res = req_json(
               "POST",
               "/api/makemkv/key",
-              {"key": "T-SmokeKey1234567890123456"},
+              {"action": "set", "key": "T-SmokeKey1234567890123456"},
           )
           assert code == 200, (code, ok_key_res)
           assert ok_key_res.get("key_kind") == "beta", ok_key_res
-          assert ok_key_res.get("masked_key") == "T-Sm****3456", ok_key_res
 
           code, state_after_key = req_json("GET", "/api/state")
           assert code == 200, code
           assert "makemkv_key" not in state_after_key["settings"], state_after_key["settings"]
+          assert "makemkv_key_source" not in state_after_key["settings"], state_after_key["settings"]
+          assert "makemkv_key_masked" not in state_after_key, state_after_key
           assert state_after_key.get("makemkv_key_configured") is True, state_after_key
           assert state_after_key.get("makemkv_key_kind") == "beta", state_after_key
+
+          code, custom_key_res = req_json(
+              "POST",
+              "/api/makemkv/key",
+              {"key": "M-SmokeCustomKey1234567890"},
+          )
+          assert code == 200, (code, custom_key_res)
+          assert custom_key_res.get("key_kind") == "registered", custom_key_res
+
+          code, state_after_custom = req_json("GET", "/api/state")
+          assert code == 200, code
+          assert "makemkv_key" not in state_after_custom["settings"], state_after_custom["settings"]
+          assert "makemkv_key_source" not in state_after_custom["settings"], state_after_custom["settings"]
+          assert "makemkv_key_masked" not in state_after_custom, state_after_custom
+          assert state_after_custom.get("makemkv_key_configured") is True, state_after_custom
+          assert state_after_custom.get("makemkv_key_kind") == "registered", state_after_custom
 
           seeded_out = subprocess.check_output(
               [
@@ -228,7 +253,7 @@ jobs:
                       "conf = pathlib.Path('/config/settings.conf').read_text(encoding='utf-8'); "
                       "assert '+sel:all,-sel:core' in xml, xml; "
                       "assert 'app_DataDir' in conf and 'app_DefaultSelectionString' in conf and '/output' in conf, conf; "
-                      "assert 'app_Key = \"T-SmokeKey1234567890123456\"' in conf, conf; "
+                      "assert 'app_Key = \"M-SmokeCustomKey1234567890\"' in conf, conf; "
                       "print('seeded_ok')"
                   ),
               ],
