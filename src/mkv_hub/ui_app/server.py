@@ -16,6 +16,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
 from mkv_hub.contracts import SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS
+from mkv_hub.ui_app.auth import AuthManager, SESSION_COOKIE_NAME
 from mkv_hub.ui_app.state import AppService, is_desktop_open_supported
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -69,13 +70,16 @@ def _open_directory(path_str: str) -> None:
         subprocess.Popen(["xdg-open", str(target)])
 
 
-def _default_browse_dir() -> Path:
+def _default_browse_dir(preferred_dir: str | None = None) -> Path:
     candidates: list[Path] = []
-    env_media = os.environ.get("MKV_HUB_MEDIA_DIR", "").strip()
-    if env_media:
-        candidates.append(Path(env_media))
+    if preferred_dir and preferred_dir.strip():
+        candidates.append(Path(preferred_dir.strip()))
+    for env_key in ("MKV_HUB_INPUT_DIR", "MKV_HUB_MEDIA_DIR"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            candidates.append(Path(val))
     if os.name != "nt":
-        candidates.extend([Path("/media"), Path("/data")])
+        candidates.extend([Path("/output"), Path("/media"), Path("/data")])
     candidates.append(Path.home())
     for cand in candidates:
         try:
@@ -86,7 +90,7 @@ def _default_browse_dir() -> Path:
     return Path.cwd().resolve()
 
 
-def _browse_roots() -> list[dict[str, str]]:
+def _browse_roots(preferred_dir: str | None = None) -> list[dict[str, str]]:
     roots: list[dict[str, str]] = []
     seen: set[str] = set()
 
@@ -102,11 +106,16 @@ def _browse_roots() -> list[dict[str, str]]:
         seen.add(resolved)
         roots.append({"name": name, "path": resolved})
 
-    env_media = os.environ.get("MKV_HUB_MEDIA_DIR", "").strip()
-    if env_media:
-        p = Path(env_media)
+    if preferred_dir and preferred_dir.strip():
+        p = Path(preferred_dir.strip())
         add_root(p.name or str(p), p)
+    for env_key in ("MKV_HUB_INPUT_DIR", "MKV_HUB_MEDIA_DIR"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            p = Path(val)
+            add_root(p.name or str(p), p)
     if os.name != "nt":
+        add_root("output", Path("/output"))
         add_root("media", Path("/media"))
         add_root("data", Path("/data"))
         home = Path.home()
@@ -131,7 +140,10 @@ def _browse_roots() -> list[dict[str, str]]:
 
 
 def list_filesystem(
-    path_str: str | None = None, *, include_files: bool = False
+    path_str: str | None = None,
+    *,
+    include_files: bool = False,
+    preferred_dir: str | None = None,
 ) -> dict[str, Any]:
     """List server directories and optional media/subtitle files for web file browsing."""
     if path_str and path_str.strip():
@@ -140,7 +152,7 @@ def list_filesystem(
             raise FileNotFoundError("目录不存在")
         target = target.resolve()
     else:
-        target = _default_browse_dir()
+        target = _default_browse_dir(preferred_dir=preferred_dir)
 
     is_posix_root = os.name != "nt" and str(target) == "/"
     dirs: list[dict[str, Any]] = []
@@ -171,9 +183,19 @@ def list_filesystem(
     return {
         "current_path": str(target),
         "parent_path": parent_path,
-        "roots": _browse_roots(),
+        "roots": _browse_roots(preferred_dir=preferred_dir),
         "entries": dirs + files,
     }
+
+
+def _mark_authenticated_payload(payload: Any) -> None:
+    if isinstance(payload, dict):
+        auth = payload.get("auth")
+        if isinstance(auth, dict):
+            auth["authenticated"] = True
+        nested = payload.get("state")
+        if isinstance(nested, dict):
+            _mark_authenticated_payload(nested)
 
 
 class MkvHubRequestHandler(BaseHTTPRequestHandler):
@@ -195,14 +217,44 @@ class MkvHubRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
-    def _send_json(self, status: int, payload: Any) -> None:
+    def _send_json(
+        self,
+        status: int,
+        payload: Any,
+        *,
+        extra_headers: list[tuple[str, str]] | None = None,
+    ) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for hdr_name, hdr_val in extra_headers:
+                self.send_header(hdr_name, hdr_val)
         self.end_headers()
         self.wfile.write(body)
+
+    def _get_session_token(self) -> str | None:
+        cookie_header = self.headers.get("Cookie", "")
+        if not cookie_header:
+            return None
+        for part in cookie_header.split(";"):
+            key, sep, val = part.strip().partition("=")
+            if sep and key == SESSION_COOKIE_NAME:
+                return val.strip()
+        return None
+
+    def _require_auth(self) -> bool:
+        if not self._service.is_auth_required():
+            return True
+        if self._service.verify_session_token(self._get_session_token()):
+            return True
+        self._send_json(
+            HTTPStatus.UNAUTHORIZED,
+            {"error": "请先登录", "auth_required": True},
+        )
+        return False
 
     def _read_json_body(self) -> dict[str, Any]:
         length_hdr = self.headers.get("Content-Length", "0")
@@ -257,12 +309,25 @@ class MkvHubRequestHandler(BaseHTTPRequestHandler):
         try:
             if path == "/api/health":
                 self._send_json(HTTPStatus.OK, {"ok": True})
-            elif path == "/api/state":
-                self._send_json(HTTPStatus.OK, self._service.get_state())
+                return
+            if path == "/api/auth/status":
+                status_payload = self._service.get_auth_status(
+                    self._get_session_token()
+                )
+                self._send_json(HTTPStatus.OK, status_payload)
+                return
+
+            if not self._require_auth():
+                return
+
+            if path == "/api/state":
+                self._send_json(
+                    HTTPStatus.OK, self._service.get_state(authenticated=True)
+                )
             elif path == "/api/queue":
                 self._send_json(HTTPStatus.OK, {"queue": self._service.get_queue()})
             elif path == "/api/presets":
-                state = self._service.get_state()
+                state = self._service.get_state(authenticated=True)
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -271,7 +336,7 @@ class MkvHubRequestHandler(BaseHTTPRequestHandler):
                     },
                 )
             elif path == "/api/settings":
-                state = self._service.get_state()
+                state = self._service.get_state(authenticated=True)
                 self._send_json(
                     HTTPStatus.OK,
                     {"settings": state["settings"], "tools": state["tools"]},
@@ -291,7 +356,11 @@ class MkvHubRequestHandler(BaseHTTPRequestHandler):
                 include_files = include_files_raw in ("1", "true", "yes")
                 self._send_json(
                     HTTPStatus.OK,
-                    list_filesystem(req_path or None, include_files=include_files),
+                    list_filesystem(
+                        req_path or None,
+                        include_files=include_files,
+                        preferred_dir=self._service.get_input_dir(),
+                    ),
                 )
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "接口不存在"})
@@ -316,16 +385,83 @@ class MkvHubRequestHandler(BaseHTTPRequestHandler):
 
         try:
             body = self._read_json_body()
+            if path == "/api/auth/login":
+                password = str(body.get("password") or "")
+                if not self._service.is_auth_required():
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "auth": self._service.get_auth_status(authenticated=True),
+                        },
+                    )
+                    return
+                if not self._service.verify_login(password):
+                    self._send_json(
+                        HTTPStatus.UNAUTHORIZED,
+                        {"error": "密码错误", "auth_required": True},
+                    )
+                    return
+                cookie_hdr = self._service.build_set_cookie_header()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "auth": self._service.get_auth_status(authenticated=True),
+                    },
+                    extra_headers=[("Set-Cookie", cookie_hdr)],
+                )
+                return
+
+            if path == "/api/auth/logout":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True},
+                    extra_headers=[
+                        ("Set-Cookie", AuthManager.build_clear_cookie_header())
+                    ],
+                )
+                return
+
+            if path == "/api/auth/setup":
+                if not self._require_auth():
+                    return
+                skip = bool(body.get("skip", False))
+                password = str(body.get("password") or "")
+                auth_status = self._service.setup_auth(password, skip=skip)
+                if skip:
+                    extra_headers = [
+                        ("Set-Cookie", AuthManager.build_clear_cookie_header())
+                    ]
+                else:
+                    extra_headers = [
+                        ("Set-Cookie", self._service.build_set_cookie_header())
+                    ]
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "auth": auth_status},
+                    extra_headers=extra_headers,
+                )
+                return
+
+            if not self._require_auth():
+                return
+
             if path == "/api/import":
                 raw_paths = body.get("paths", [])
                 if not isinstance(raw_paths, list):
                     raise ValueError("路径列表无效")
                 state = self._service.import_paths([str(p) for p in raw_paths])
+                _mark_authenticated_payload(state)
                 self._send_json(HTTPStatus.OK, state)
             elif path == "/api/rematch":
-                self._send_json(HTTPStatus.OK, self._service.rematch())
+                state = self._service.rematch()
+                _mark_authenticated_payload(state)
+                self._send_json(HTTPStatus.OK, state)
             elif path == "/api/clear":
-                self._send_json(HTTPStatus.OK, self._service.clear_workbench())
+                state = self._service.clear_workbench()
+                _mark_authenticated_payload(state)
+                self._send_json(HTTPStatus.OK, state)
             elif path == "/api/dialog/files":
                 if self._dialogs.pick_files is None:
                     self._send_json(HTTPStatus.OK, {"supported": False, "paths": []})
@@ -333,6 +469,7 @@ class MkvHubRequestHandler(BaseHTTPRequestHandler):
                 picked = self._dialogs.pick_files()
                 if picked:
                     state = self._service.import_paths(picked)
+                    _mark_authenticated_payload(state)
                     self._send_json(
                         HTTPStatus.OK, {"supported": True, "paths": picked, "state": state}
                     )
@@ -345,6 +482,7 @@ class MkvHubRequestHandler(BaseHTTPRequestHandler):
                 picked = self._dialogs.pick_folder()
                 if picked:
                     state = self._service.import_paths(picked)
+                    _mark_authenticated_payload(state)
                     self._send_json(
                         HTTPStatus.OK, {"supported": True, "paths": picked, "state": state}
                     )
@@ -365,18 +503,29 @@ class MkvHubRequestHandler(BaseHTTPRequestHandler):
                 state = self._service.assign_pending_subtitle(
                     sub_id, str(vid) if vid else None, confirm=confirm
                 )
+                _mark_authenticated_payload(state)
                 self._send_json(HTTPStatus.OK, state)
             elif path == "/api/episode/override":
                 vid = str(body.get("video_id", ""))
                 if not vid:
                     raise ValueError("缺少视频标识")
                 state = self._service.update_episode_override(vid, body)
+                _mark_authenticated_payload(state)
+                self._send_json(HTTPStatus.OK, state)
+            elif path == "/api/episode/bdinfo":
+                vid = str(body.get("video_id", ""))
+                raw_text = str(body.get("raw_text", ""))
+                if not vid:
+                    raise ValueError("缺少视频标识")
+                state = self._service.apply_bdinfo(vid, raw_text)
+                _mark_authenticated_payload(state)
                 self._send_json(HTTPStatus.OK, state)
             elif path == "/api/episode/reset":
                 vid = str(body.get("video_id", ""))
                 if not vid:
                     raise ValueError("缺少视频标识")
                 state = self._service.reset_episode_override(vid)
+                _mark_authenticated_payload(state)
                 self._send_json(HTTPStatus.OK, state)
             elif path == "/api/group/sync":
                 gkey = str(body.get("group_key", ""))
@@ -384,6 +533,7 @@ class MkvHubRequestHandler(BaseHTTPRequestHandler):
                 if not gkey or not svid:
                     raise ValueError("缺少分组或视频标识")
                 state = self._service.sync_group_policy(gkey, svid)
+                _mark_authenticated_payload(state)
                 self._send_json(HTTPStatus.OK, state)
             elif path == "/api/queue/start":
                 vids = body.get("video_ids")
@@ -392,6 +542,7 @@ class MkvHubRequestHandler(BaseHTTPRequestHandler):
                     [str(v) for v in vids] if isinstance(vids, list) else None,
                     confirmed_overwrite=confirmed,
                 )
+                _mark_authenticated_payload(result)
                 status = (
                     HTTPStatus.CONFLICT
                     if result.get("needs_confirm")
@@ -401,6 +552,7 @@ class MkvHubRequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/queue/cancel":
                 jid = body.get("job_id")
                 state = self._service.cancel_queue(str(jid) if jid else None)
+                _mark_authenticated_payload(state)
                 self._send_json(HTTPStatus.OK, state)
             elif path == "/api/queue/retry":
                 jid = body.get("job_id")
@@ -408,9 +560,12 @@ class MkvHubRequestHandler(BaseHTTPRequestHandler):
                 state = self._service.retry_queue(
                     str(jid) if jid else None, failed_only=failed_only
                 )
+                _mark_authenticated_payload(state)
                 self._send_json(HTTPStatus.OK, state)
             elif path == "/api/queue/clear_done":
-                self._send_json(HTTPStatus.OK, self._service.clear_done_queue())
+                state = self._service.clear_done_queue()
+                _mark_authenticated_payload(state)
+                self._send_json(HTTPStatus.OK, state)
             elif path == "/api/queue/open_dir":
                 dir_path = str(body.get("path", ""))
                 if not dir_path:
@@ -418,14 +573,48 @@ class MkvHubRequestHandler(BaseHTTPRequestHandler):
                 _open_directory(dir_path)
                 self._send_json(HTTPStatus.OK, {"ok": True})
             elif path == "/api/presets":
-                self._send_json(HTTPStatus.OK, self._service.save_preset(body))
+                state = self._service.save_preset(body)
+                _mark_authenticated_payload(state)
+                self._send_json(HTTPStatus.OK, state)
             elif path == "/api/presets/select":
                 pid = str(body.get("preset_id", ""))
                 if not pid:
                     raise ValueError("缺少预设标识")
-                self._send_json(HTTPStatus.OK, self._service.select_preset(pid))
+                state = self._service.select_preset(pid)
+                _mark_authenticated_payload(state)
+                self._send_json(HTTPStatus.OK, state)
             elif path == "/api/settings":
-                self._send_json(HTTPStatus.OK, self._service.update_settings(body))
+                had_clear = bool(body.get("clear_password"))
+                had_new_pw = (
+                    not had_clear
+                    and isinstance(body.get("password"), str)
+                    and bool(str(body.get("password") or "").strip())
+                )
+                state = self._service.update_settings(body)
+                _mark_authenticated_payload(state)
+                extra_headers: list[tuple[str, str]] = []
+                if had_clear:
+                    extra_headers.append(
+                        ("Set-Cookie", AuthManager.build_clear_cookie_header())
+                    )
+                elif had_new_pw:
+                    extra_headers.append(
+                        ("Set-Cookie", self._service.build_set_cookie_header())
+                    )
+                self._send_json(
+                    HTTPStatus.OK,
+                    state,
+                    extra_headers=extra_headers or None,
+                )
+            elif path == "/api/makemkv/key":
+                action = body.get("action")
+                key = body.get("key")
+                res = self._service.update_makemkv_key(
+                    action=str(action) if action else None,
+                    key=str(key) if key is not None else None,
+                )
+                _mark_authenticated_payload(res)
+                self._send_json(HTTPStatus.OK, res)
             elif path == "/api/tools/detect":
                 self._send_json(HTTPStatus.OK, {"tools": self._service.detect_tools()})
             else:
@@ -444,10 +633,14 @@ class MkvHubRequestHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         path = parsed.path
+        if path.startswith("/api/"):
+            if not self._require_auth():
+                return
         if path.startswith("/api/presets/"):
             preset_id = unquote(path[len("/api/presets/") :]).strip()
             try:
                 state = self._service.delete_preset(preset_id)
+                _mark_authenticated_payload(state)
                 self._send_json(HTTPStatus.OK, state)
             except KeyError as exc:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc.args[0])})
