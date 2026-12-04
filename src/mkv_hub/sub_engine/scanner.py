@@ -109,8 +109,8 @@ def parse_mpls_info(
             clip_name = clip_raw.decode("ascii", errors="ignore").strip("\x00 ").strip()
 
             item_dur = 0.0
-            if item_len >= 22 and item_start + 22 <= len(data):
-                in_time, out_time = struct.unpack_from(">II", data, item_start + 14)
+            if item_len >= 20 and item_start + 20 <= len(data):
+                in_time, out_time = struct.unpack_from(">II", data, item_start + 12)
                 if out_time > in_time:
                     item_dur = (out_time - in_time) / 45000.0
 

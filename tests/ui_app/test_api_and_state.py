@@ -37,7 +37,7 @@ def _make_mpls(clip_name: str, duration_sec: int, chapters: int) -> bytes:
     item_body = (
         clip_name.encode("ascii")[:5].ljust(5, b"0")
         + b"M2TS"
-        + b"\x00" * 5
+        + b"\x00" * 3
         + struct.pack(">II", in_t, out_t)
         + b"\x00" * 12
     )

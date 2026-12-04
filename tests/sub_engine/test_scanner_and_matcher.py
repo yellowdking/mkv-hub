@@ -31,8 +31,8 @@ def _build_mpls(
         dur_s = durations_sec[idx] if durations_sec and idx < len(durations_sec) else 0.0
         in_ticks = 45000 * 10
         out_ticks = in_ticks + int(round(dur_s * 45000.0))
-        # Offsets from item_start: 0..5 clip, 5..9 "M2TS", 9..14 flags/stc(5B), 14..22 in_time/out_time(8B) -> 22 bytes
-        body = clip_bytes + b"M2TS" + (b"\x00" * 5) + struct.pack(">II", in_ticks, out_ticks)
+        # Offsets from item_start: 0..5 clip, 5..9 "M2TS", 9..12 flags/stc(3B), 12..20 in_time/out_time(8B) -> 20 bytes
+        body = clip_bytes + b"M2TS" + (b"\x00" * 3) + struct.pack(">II", in_ticks, out_ticks)
         play_items.extend(struct.pack(">H", len(body)) + body)
 
     playlist_section = struct.pack(">IHHH", 6 + len(play_items), 0, len(clips), 0) + bytes(play_items)
