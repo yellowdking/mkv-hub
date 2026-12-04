@@ -786,7 +786,10 @@ class UiAppApiAndStateTest(unittest.TestCase):
             ],
         )
 
-        with patch.dict(os.environ, {"MKV_HUB_MEDIA_DIR": str(browse_root)}):
+        with (
+            patch.dict(os.environ, {"MKV_HUB_MEDIA_DIR": str(browse_root)}),
+            patch.object(self.service._settings, "input_dir", ""),
+        ):
             status, default_res = self.client.request("GET", "/api/fs/list")
             self.assertEqual(status, 200)
             self.assertEqual(default_res["current_path"], str(browse_root.resolve()))
