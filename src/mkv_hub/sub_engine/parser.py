@@ -10,10 +10,11 @@ from mkv_hub.contracts import EpisodeKey, MediaKind
 
 # Language / track suffixes often placed before the file extension or in brackets.
 _FILENAME_LANG_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"(?<![a-z0-9])(scjp|chs[_&+\-]?jpn?|chsjp|jpsc|gb[_&+\-]?jp|简日|簡日)(?![a-z0-9])", re.I), "简日"),
-    (re.compile(r"(?<![a-z0-9])(tcjp|cht[_&+\-]?jpn?|chtjp|jptc|big5[_&+\-]?jp|繁日)(?![a-z0-9])", re.I), "繁日"),
-    (re.compile(r"(?<![a-z0-9])(scen|chs[_&+\-]?eng?|简英|簡英)(?![a-z0-9])", re.I), "简英"),
-    (re.compile(r"(?<![a-z0-9])(tcen|cht[_&+\-]?eng?|繁英)(?![a-z0-9])", re.I), "繁英"),
+    (re.compile(r"(?<![a-z0-9])(scjp|chs[_&+\-]?jpn?|sc[_&+\-]?jpn?|cn[_&+\-]?jpn?|chsjp|jpsc|gb[_&+\-]?jp|简日|簡日|中日)(?![a-z0-9])", re.I), "简日"),
+    (re.compile(r"(?<![a-z0-9])(tcjp|cht[_&+\-]?jpn?|tc[_&+\-]?jpn?|chtjp|jptc|big5[_&+\-]?jp|繁日)(?![a-z0-9])", re.I), "繁日"),
+    (re.compile(r"(?<![a-z0-9])(scen|chs[_&+\-]?eng?|sc[_&+\-]?eng?|cn[_&+\-]?eng?|简英|簡英|中英)(?![a-z0-9])", re.I), "简英"),
+    (re.compile(r"(?<![a-z0-9])(tcen|cht[_&+\-]?eng?|tc[_&+\-]?eng?|繁英)(?![a-z0-9])", re.I), "繁英"),
+    (re.compile(r"(?<![a-z0-9])(中韩|中韓|简韩|簡韓|繁韩|繁韓|chs[_&+\-]?kor?|cht[_&+\-]?kor?|sc[_&+\-]?kor?|tc[_&+\-]?kor?)(?![a-z0-9])", re.I), "双语"),
     (re.compile(r"(?<![a-z0-9])(zh[-_]?hans|chs|sc|gb|gbk|simp|simplified|简体|简中|簡體)(?![a-z0-9])", re.I), "简体"),
     (re.compile(r"(?<![a-z0-9])(zh[-_]?hant|cht|tc|big5|trad|traditional|繁体|繁體|繁中)(?![a-z0-9])", re.I), "繁体"),
     (re.compile(r"(?<![a-z0-9])(jpn|jap|ja|jp|japanese|日语|日語|日文|日字)(?![a-z0-9])", re.I), "日语"),
@@ -109,8 +110,12 @@ _DASH_EP_RE = re.compile(
     re.I,
 )
 _TRAILING_NUM_RE = re.compile(
-    r"(?:^|[\s._])(\d{1,3}(?:\.\d+)?)"
-    r"(?:\s*[-~]\s*(\d{1,3}(?:\.\d+)?))?(?:v(\d+))?(?=\s*(?:$|[.\[\(]))",
+    r"(?:^|[\s._])0*(\d{1,3}(?:\.\d+)?)"
+    r"(?:\s*[-~]\s*0*(\d{1,3}(?:\.\d+)?))?(?:v(\d+))?(?=\s*(?:$|[.\[\(]))",
+    re.I,
+)
+_MAKEMKV_TITLE_RE = re.compile(
+    r"(?:(?:^|(?<![A-Za-z0-9]))(?:title|[A-Z]\d+)_t(\d{2})|_t(\d{2}))(?![A-Za-z0-9])",
     re.I,
 )
 
@@ -138,6 +143,7 @@ _GENERIC_DIR_NAMES: frozenset[str] = frozenset(
         "videos",
         "bdmv",
         "stream",
+        "playlist",
         "fonts",
         "font",
         "ncop",
@@ -146,6 +152,13 @@ _GENERIC_DIR_NAMES: frozenset[str] = frozenset(
         "ed",
         "pv",
         "menu",
+        "output",
+        "input",
+        "media",
+        "data",
+        "downloads",
+        "remux",
+        "makemkv",
     }
 )
 
@@ -265,7 +278,15 @@ def _extract_episode_key(
             rem = text[: m.start()] + " " + text[m.end() :]
             return EpisodeKey(kind="episode", season=season, episode=ep, episode_end=ep_end, version=ver), rem
 
-    # 4. No episode number found
+    # 4. MakeMKV title patterns (title_t00, B1_t00, C1_t02, _t00.._t99)
+    m_mkv = _MAKEMKV_TITLE_RE.search(text)
+    if m_mkv:
+        ep_raw = m_mkv.group(1) or m_mkv.group(2)
+        ep = normalize_episode_num(ep_raw)
+        rem = text[: m_mkv.start()] + " " + text[m_mkv.end() :]
+        return EpisodeKey(kind="episode", season=season, episode=ep), rem
+
+    # 5. No episode number found
     kind_fallback: MediaKind = "unknown"
     return EpisodeKey(kind=kind_fallback, season=season), text
 
@@ -333,7 +354,7 @@ def _as_cross_platform_path(dir_path: str) -> PurePosixPath:
 def infer_title_from_dir(dir_path: str) -> str:
     """Infer a series title from the nearest non-generic directory name."""
     p = _as_cross_platform_path(dir_path)
-    for candidate in (p, p.parent):
+    for candidate in (p, *p.parents[:3]):
         name = candidate.name.strip()
         if not name or _DRIVE_PART_RE.match(name):
             continue
