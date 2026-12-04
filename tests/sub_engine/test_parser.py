@@ -158,7 +158,18 @@ class ParserTest(unittest.TestCase):
 
     def test_filename_language_hints_and_similarity(self) -> None:
         self.assertEqual(extract_filename_language_hint("ep01.scjp.ass"), "简日")
+        self.assertEqual(extract_filename_language_hint("ep01.中日.ass"), "简日")
+        self.assertEqual(extract_filename_language_hint("ep01.cn&jp.ass"), "简日")
         self.assertEqual(extract_filename_language_hint("ep01.tcjp.ass"), "繁日")
+        self.assertEqual(extract_filename_language_hint("ep01.中英.ass"), "简英")
+        self.assertEqual(extract_filename_language_hint("ep01.chs&eng.ass"), "简英")
+        self.assertEqual(extract_filename_language_hint("ep01.sc&en.ass"), "简英")
+        self.assertEqual(extract_filename_language_hint("ep01.cht&eng.ass"), "繁英")
+        self.assertEqual(extract_filename_language_hint("ep01.tc&en.ass"), "繁英")
+        self.assertEqual(extract_filename_language_hint("ep01.中韩.ass"), "双语")
+        self.assertEqual(extract_filename_language_hint("ep01.简韩.ass"), "双语")
+        self.assertEqual(extract_filename_language_hint("ep01.繁韩.ass"), "双语")
+        self.assertEqual(extract_filename_language_hint("ep01.chs&kor.ass"), "双语")
         self.assertEqual(extract_filename_language_hint("ep01.chs.ass"), "简体")
         self.assertEqual(extract_filename_language_hint("ep01.cht.ass"), "繁体")
         self.assertEqual(extract_filename_language_hint("ep01.signs.ass"), "特效")
@@ -171,6 +182,28 @@ class ParserTest(unittest.TestCase):
         self.assertLess(
             compute_title_similarity("Sousou no Frieren", "Attack on Titan"), 0.25
         )
+
+    def test_makemkv_title_patterns_and_generic_dirs(self) -> None:
+        t1, k1 = parse_media_filename("title_t00.mkv", "/output")
+        self.assertEqual(t1, "")
+        self.assertEqual(k1.kind, "episode")
+        self.assertEqual(k1.episode, "00")
+
+        t2, k2 = parse_media_filename("B1_t00.mkv", "/media/MyMovie/remux")
+        self.assertEqual(t2, "MyMovie")
+        self.assertEqual(k2.episode, "00")
+
+        t3, k3 = parse_media_filename("C1_t02.mkv", "/data/downloads/makemkv")
+        self.assertEqual(t3, "")
+        self.assertEqual(k3.episode, "02")
+
+        t4, k4 = parse_media_filename("Dune_Part_Two_t05.mkv", "/input")
+        self.assertEqual(t4, "Dune Part Two")
+        self.assertEqual(k4.episode, "05")
+
+        t5, k5 = parse_media_filename("00001.mpls", "/media/Frieren/BDMV/PLAYLIST")
+        self.assertEqual(t5, "Frieren")
+        self.assertEqual(k5.episode, "01")
 
 
 if __name__ == "__main__":
