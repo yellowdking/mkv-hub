@@ -16,6 +16,20 @@ from mkv_hub.contracts import SubtitleEnginePort
 from mkv_hub.sub_engine import SubtitleEngine
 
 
+def _build_mpls(clips: list[str]) -> bytes:
+    """Construct a minimal valid Blu-ray MPLS binary with PlayItems."""
+    play_items = bytearray()
+    for clip in clips:
+        clip_bytes = clip.encode("ascii")[:5].ljust(5, b"\x00")
+        body = clip_bytes + b"M2TS" + b"\x00" * 4
+        play_items.extend(struct.pack(">H", len(body)) + body)
+
+    playlist_header = struct.pack(">IHHH", 6 + len(play_items), 0, len(clips), 0)
+    playlist_start = 40
+    header = b"MPLS0200" + struct.pack(">III", playlist_start, 0, 0) + b"\x00" * 20
+    return header + playlist_header + bytes(play_items)
+
+
 def _minimal_ttf(family_name: str) -> bytes:
     raw_str = family_name.encode("utf-16-be")
     rec = struct.pack(">HHHHHH", 3, 1, 0x0409, 1, len(raw_str), 0)
@@ -246,6 +260,52 @@ class ScannerAndMatcherTest(unittest.TestCase):
 
             self.assertFalse(by_sub["ShowCross 第02话.idx"].recommended_enabled)
             self.assertIn("companion_missing", by_sub["ShowCross 第02话.idx"].analysis.warnings)
+
+    def test_scan_bdmv_mpls_filters_menus_and_skips_raw_m2ts(self) -> None:
+        engine = SubtitleEngine()
+        with tempfile.TemporaryDirectory() as tmp:
+            show_root = Path(tmp) / "MyAnimeBD"
+            playlist_dir = show_root / "BDMV" / "PLAYLIST"
+            stream_dir = show_root / "BDMV" / "STREAM"
+            playlist_dir.mkdir(parents=True)
+            stream_dir.mkdir(parents=True)
+
+            # Main feature >= 2 MB (via 2 clips summing > 2 MB)
+            (stream_dir / "00001.m2ts").write_bytes(b"\x00" * (1_500_000))
+            (stream_dir / "00002.m2ts").write_bytes(b"\x00" * (1_000_000))
+            # Tiny menu/bumper clip < 2 MB
+            (stream_dir / "00099.m2ts").write_bytes(b"\x00" * 100_000)
+            # Standalone m2ts outside BDMV should still be scanned
+            standalone = Path(tmp) / "Outside" / "extra_01.m2ts"
+            standalone.parent.mkdir(parents=True)
+            standalone.write_bytes(b"outside")
+
+            (playlist_dir / "00001.mpls").write_bytes(_build_mpls(["00001", "00002"]))
+            (playlist_dir / "00099.mpls").write_bytes(_build_mpls(["00099"]))
+            (playlist_dir / "corrupt.mpls").write_bytes(b"NOT_MPLS")
+
+            inv = engine.scan_sources([str(show_root), str(standalone.parent)])
+            filenames = [v.filename for v in inv.videos]
+            self.assertEqual(sorted(filenames), ["00001.mpls", "extra_01.m2ts"])
+            mpls_asset = next(v for v in inv.videos if v.filename == "00001.mpls")
+            self.assertEqual(mpls_asset.clean_title, "MyAnimeBD")
+            self.assertEqual(mpls_asset.episode_key.episode, "01")
+
+    def test_scan_bdmv_keeps_small_stub_mpls_when_no_large_playlist_exists(self) -> None:
+        engine = SubtitleEngine()
+        with tempfile.TemporaryDirectory() as tmp:
+            show_root = Path(tmp) / "SmallStubBD"
+            playlist_dir = show_root / "BDMV" / "PLAYLIST"
+            stream_dir = show_root / "BDMV" / "STREAM"
+            playlist_dir.mkdir(parents=True)
+            stream_dir.mkdir(parents=True)
+
+            (stream_dir / "00001.m2ts").write_bytes(b"\x00" * 1024)
+            (playlist_dir / "00001.mpls").write_bytes(_build_mpls(["00001"]))
+            (playlist_dir / "00002.mpls").write_bytes(_build_mpls(["00002"]))
+
+            inv = engine.scan_sources([str(show_root)])
+            self.assertEqual([v.filename for v in inv.videos], ["00001.mpls", "00002.mpls"])
 
 
 if __name__ == "__main__":

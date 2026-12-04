@@ -224,6 +224,15 @@ class EndToEndSmokeTest(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertTrue(health["ok"])
 
+            status, init_state = _http_json(base_url, "GET", "/api/state")
+            self.assertEqual(status, 200)
+            self.assertEqual(init_state["active_preset_id"], "default")
+            default_preset = next(
+                p for p in init_state["presets"] if p["id"] == "default"
+            )
+            self.assertEqual(default_preset["name"], "双语优先")
+            self.assertEqual(default_preset["default_priority_key"], "双语优先")
+
             status, state = _http_json(
                 base_url,
                 "POST",
