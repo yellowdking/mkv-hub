@@ -778,7 +778,30 @@ function renderSettings() {
   $("set-output-dir").value = s.output_dir || "";
   $("set-password").value = "";
   $("btn-clear-password").disabled = !auth.auth_required;
-  $("set-makemkv-key").value = s.makemkv_key || "";
+
+  const mkInp = $("set-makemkv-key");
+  const mkMasked = state.data?.makemkv_key_masked || "";
+  if (document.activeElement !== mkInp) {
+    mkInp.value = "";
+  }
+  mkInp.placeholder = mkMasked
+    ? `已生效 ${mkMasked}（留空不修改）`
+    : "输入激活码或口令";
+
+  const mkBadge = $("makemkv-key-badge");
+  const mkConfigured = Boolean(state.data?.makemkv_key_configured);
+  const mkKind = state.data?.makemkv_key_kind || "";
+  mkBadge.classList.toggle("ok", mkConfigured);
+  if (mkConfigured) {
+    mkBadge.textContent =
+      mkKind === "permanent"
+        ? "永久码"
+        : mkKind === "beta"
+          ? "免费码"
+          : "已设置";
+  } else {
+    mkBadge.textContent = "未设置";
+  }
 
   const badge = $("settings-tool-badge");
   badge.textContent = tools.status_text || "缺少 mkvmerge";
@@ -1420,9 +1443,31 @@ function bindEvents() {
     }
   });
 
+  $("btn-apply-makemkv-key").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/makemkv/key", "POST", {
+        key: $("set-makemkv-key").value.trim(),
+      });
+      $("set-makemkv-key").value = "";
+      if (res.data.state) {
+        applyState(res.data.state);
+      }
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("set-makemkv-key").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      $("btn-apply-makemkv-key").click();
+    }
+  });
+
   $("btn-refresh-makemkv-key").addEventListener("click", async () => {
     try {
       const res = await api("/api/makemkv/key", "POST", { action: "refresh" });
+      $("set-makemkv-key").value = "";
       if (res.data.state) {
         applyState(res.data.state);
       }
@@ -1493,13 +1538,17 @@ function bindEvents() {
         duplicate_policy: $("set-duplicate").value,
         input_dir: $("set-input-dir").value.trim(),
         output_dir: $("set-output-dir").value.trim(),
-        makemkv_key: $("set-makemkv-key").value.trim(),
       };
+      const rawMkKey = $("set-makemkv-key").value.trim();
+      if (rawMkKey) {
+        payload.makemkv_key = rawMkKey;
+      }
       const newPassword = $("set-password").value;
       if (newPassword && newPassword.trim()) {
         payload.password = newPassword;
       }
       const res = await api("/api/settings", "POST", payload);
+      $("set-makemkv-key").value = "";
       applyState(res.data);
     } catch (err) {
       showToast(err.message);
