@@ -3,20 +3,22 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import os
 import re
 import shutil
 import sys
 import threading
-import uuid
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+import mkv_hub.mux_core as _mux_core_mod
 from mkv_hub.contracts import (
     DEFAULT_PRIORITY_KEY,
     DEFAULT_PRIORITY_PRESETS,
     LANGUAGE_LABELS,
+    VIDEO_EXTENSIONS,
     AppSettings,
     DuplicatePolicy,
     EpisodeMatchGroup,
@@ -43,7 +45,6 @@ from mkv_hub.mux_core import (
     MuxCore,
     MuxQueueManager,
     classify_makemkv_key,
-    default_input_dir,
     ensure_makemkv_defaults,
     parse_bdinfo,
     read_makemkv_key,
@@ -55,7 +56,43 @@ from mkv_hub.mux_core import (
 from mkv_hub.sub_engine import SubtitleEngine
 from mkv_hub.ui_app.auth import AuthManager, hash_password
 
-DEFAULT_PRESET_ID = "default"
+
+def _is_container_mode() -> bool:
+    fn = getattr(_mux_core_mod, "is_container_mode", None)
+    if callable(fn):
+        return bool(fn())
+    return os.environ.get("MKV_HUB_CONTAINER", "").strip() == "1"
+
+
+def _default_input_dir() -> str:
+    fn = getattr(_mux_core_mod, "default_input_dir", None)
+    if callable(fn):
+        val = str(fn() or "").strip()
+        if _is_container_mode() and (not val or val == "/output"):
+            for env_key in ("MKV_HUB_INPUT_DIR", "MKV_HUB_MEDIA_DIR"):
+                env_val = os.environ.get(env_key, "").strip()
+                if env_val:
+                    return env_val
+            return "/media"
+        return val
+    for env_key in ("MKV_HUB_INPUT_DIR", "MKV_HUB_MEDIA_DIR"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
+    return "/media" if _is_container_mode() else ""
+
+
+def _default_output_dir() -> str:
+    fn = getattr(_mux_core_mod, "default_output_dir", None)
+    if callable(fn):
+        val = str(fn() or "").strip()
+        if _is_container_mode() and not val:
+            return os.environ.get("MKV_HUB_OUTPUT_DIR", "").strip() or "/output"
+        return val
+    val = os.environ.get("MKV_HUB_OUTPUT_DIR", "").strip()
+    if val:
+        return val
+    return "/output" if _is_container_mode() else ""
 
 
 def _clamp_concurrency(value: Any) -> int:
@@ -80,7 +117,7 @@ def _valid_priority_key(value: Any) -> str:
 
 def is_desktop_open_supported() -> bool:
     """Return False in containers or headless Linux environments without GUI/xdg-open."""
-    if os.environ.get("MKV_HUB_CONTAINER", "").strip() == "1":
+    if _is_container_mode():
         return False
     if sys.platform.startswith("linux"):
         has_display = bool(
@@ -90,6 +127,105 @@ def is_desktop_open_supported() -> bool:
         if not has_display and shutil.which("xdg-open") is None:
             return False
     return True
+
+
+def _source_id(path_obj: Path) -> str:
+    norm = os.path.normcase(os.path.abspath(str(path_obj)))
+    return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:12]
+
+
+def _is_bdmv_root(dir_path: Path) -> bool:
+    try:
+        with os.scandir(dir_path) as it:
+            bdmv_dir: Path | None = None
+            for entry in it:
+                if entry.name.lower() == "bdmv" and entry.is_dir():
+                    bdmv_dir = Path(entry.path)
+                    break
+        if bdmv_dir is None:
+            return False
+        with os.scandir(bdmv_dir) as bdmv_it:
+            for sub in bdmv_it:
+                low = sub.name.lower()
+                if low == "playlist" and sub.is_dir():
+                    return True
+                if low in ("index.bdmv", "movieobject.bdmv") and sub.is_file():
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _sum_bdmv_size_and_mtime(disc_dir: Path) -> tuple[int, float]:
+    total_size = 0
+    max_mtime = 0.0
+    try:
+        max_mtime = disc_dir.stat().st_mtime
+    except OSError:
+        pass
+    stack: list[tuple[Path, bool]] = [(disc_dir, False)]
+    while stack:
+        curr, in_bdmv = stack.pop()
+        try:
+            with os.scandir(curr) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.startswith("."):
+                        continue
+                    low = name.lower()
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if in_bdmv and low == "backup":
+                                continue
+                            stack.append((Path(entry.path), low == "bdmv"))
+                        elif entry.is_file(follow_symlinks=False):
+                            st = entry.stat(follow_symlinks=False)
+                            total_size += st.st_size
+                            if st.st_mtime > max_mtime:
+                                max_mtime = st.st_mtime
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total_size, max_mtime
+
+
+def _scan_folder_videos(folder: Path) -> tuple[int, int, float]:
+    video_count = 0
+    total_size = 0
+    max_mtime = 0.0
+    try:
+        max_mtime = folder.stat().st_mtime
+    except OSError:
+        pass
+    stack: list[Path] = [folder]
+    while stack:
+        curr = stack.pop()
+        try:
+            with os.scandir(curr) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.startswith("."):
+                        continue
+                    low = name.lower()
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if low in ("bdmv", "certificate"):
+                                continue
+                            stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            st = entry.stat(follow_symlinks=False)
+                            total_size += st.st_size
+                            if st.st_mtime > max_mtime:
+                                max_mtime = st.st_mtime
+                            ext = Path(name).suffix.lower()
+                            if ext in VIDEO_EXTENSIONS and ext != ".mpls":
+                                video_count += 1
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return video_count, total_size, max_mtime
 
 
 class AppService:
@@ -113,7 +249,25 @@ class AppService:
 
         self._config_store = config_store or ConfigStore(config_path=config_path)
         self._settings = self._config_store.get_settings()
-        self._presets = self._config_store.list_presets()
+        self._extra_settings: dict[str, Any] = {
+            "default_priority_key": _valid_priority_key(
+                getattr(self._settings, "default_priority_key", DEFAULT_PRIORITY_KEY)
+            ),
+            "keep_original_audio": bool(
+                getattr(self._settings, "keep_original_audio", True)
+            ),
+            "keep_original_subs": bool(
+                getattr(self._settings, "keep_original_subs", False)
+            ),
+            "attach_fonts": bool(getattr(self._settings, "attach_fonts", True)),
+            "drop_compat_audio": bool(
+                getattr(self._settings, "drop_compat_audio", True)
+            ),
+        }
+
+        if _is_container_mode():
+            self._settings.input_dir = self.get_input_dir()
+            self._settings.output_dir = self.get_output_dir()
 
         if backend is None:
             backend = FakeMuxBackend() if use_mock else MkvmergeBackend(self._settings)
@@ -137,7 +291,6 @@ class AppService:
             duplicate_policy=self._settings.duplicate_policy,
         )
 
-        self._active_preset_id = self._pick_initial_preset_id()
         self._tool_status = self._detect_tools_internal()
 
         self._imported_paths: list[str] = []
@@ -150,9 +303,30 @@ class AppService:
         self._pending_subtitles: list[SubtitleBinding] = []
         self._effective_bindings: dict[str, list[SubtitleBinding]] = {}
 
+        if _is_container_mode() and not use_mock:
+            try:
+                sources = self.list_media_sources()
+                muxable = [
+                    s for s in sources if s.get("kind") in ("bdmv", "folder", "video")
+                ]
+                if muxable:
+                    self.import_paths([muxable[0]["path"]], replace=True)
+            except Exception:  # noqa: BLE001
+                pass
+
     @property
     def auth(self) -> AuthManager:
         return self._auth
+
+    def _setting_value(self, field_name: str, default: Any) -> Any:
+        if hasattr(self._settings, field_name):
+            return getattr(self._settings, field_name)
+        return self._extra_settings.get(field_name, default)
+
+    def _set_setting_value(self, field_name: str, value: Any) -> None:
+        self._extra_settings[field_name] = value
+        if hasattr(self._settings, field_name):
+            setattr(self._settings, field_name, value)
 
     def get_auth_status(
         self, token: str | None = None, *, authenticated: bool | None = None
@@ -193,7 +367,216 @@ class AppService:
 
     def get_input_dir(self) -> str:
         with self._lock:
-            return (self._settings.input_dir or "").strip() or default_input_dir()
+            if _is_container_mode():
+                return _default_input_dir() or "/media"
+            return (self._settings.input_dir or "").strip() or _default_input_dir()
+
+    def get_output_dir(self) -> str:
+        with self._lock:
+            if _is_container_mode():
+                return _default_output_dir() or "/output"
+            return (self._settings.output_dir or "").strip() or _default_output_dir()
+
+    def list_media_sources(self) -> list[dict[str, Any]]:
+        """Discover selectable BDMV, ISO, show folder, and video projects in input_dir."""
+        with self._lock:
+            in_dir = self.get_input_dir()
+        if not in_dir:
+            return []
+        root = Path(in_dir)
+        try:
+            if not root.is_dir():
+                return []
+        except OSError:
+            return []
+
+        if _is_bdmv_root(root):
+            size_bytes, mtime = _sum_bdmv_size_and_mtime(root)
+            return [
+                {
+                    "id": _source_id(root),
+                    "name": root.name or str(root),
+                    "path": str(root),
+                    "kind": "bdmv",
+                    "video_count": 1,
+                    "size_bytes": size_bytes,
+                    "modified_at": mtime,
+                }
+            ]
+
+        sources: list[dict[str, Any]] = []
+        skip_names = {"$recycle.bin", "system volume information"}
+
+        try:
+            top_entries = sorted(
+                (
+                    e
+                    for e in os.scandir(root)
+                    if not e.name.startswith(".") and e.name.lower() not in skip_names
+                ),
+                key=lambda item: (item.name.lower(), item.name),
+            )
+        except OSError:
+            return []
+
+        for entry in top_entries:
+            entry_path = Path(entry.path)
+            try:
+                if entry.is_file():
+                    ext = Path(entry.name).suffix.lower()
+                    st = entry.stat()
+                    if ext == ".iso":
+                        sources.append(
+                            {
+                                "id": _source_id(entry_path),
+                                "name": Path(entry.name).stem,
+                                "path": str(entry_path),
+                                "kind": "iso",
+                                "video_count": 1,
+                                "size_bytes": st.st_size,
+                                "modified_at": st.st_mtime,
+                            }
+                        )
+                    elif ext in VIDEO_EXTENSIONS and ext != ".mpls":
+                        sources.append(
+                            {
+                                "id": _source_id(entry_path),
+                                "name": entry.name,
+                                "path": str(entry_path),
+                                "kind": "video",
+                                "video_count": 1,
+                                "size_bytes": st.st_size,
+                                "modified_at": st.st_mtime,
+                            }
+                        )
+                elif entry.is_dir():
+                    if _is_bdmv_root(entry_path):
+                        size_bytes, mtime = _sum_bdmv_size_and_mtime(entry_path)
+                        sources.append(
+                            {
+                                "id": _source_id(entry_path),
+                                "name": entry.name,
+                                "path": str(entry_path),
+                                "kind": "bdmv",
+                                "video_count": 1,
+                                "size_bytes": size_bytes,
+                                "modified_at": mtime,
+                            }
+                        )
+                        continue
+
+                    # Check depth-2 children for BDMV or ISO inside category folders.
+                    try:
+                        sub_entries = sorted(
+                            (
+                                s
+                                for s in os.scandir(entry_path)
+                                if not s.name.startswith(".")
+                                and s.name.lower() not in skip_names
+                            ),
+                            key=lambda item: (item.name.lower(), item.name),
+                        )
+                    except OSError:
+                        sub_entries = []
+
+                    has_depth2_disc = False
+                    for sub in sub_entries:
+                        try:
+                            if sub.is_dir() and _is_bdmv_root(Path(sub.path)):
+                                has_depth2_disc = True
+                                break
+                            if sub.is_file() and Path(sub.name).suffix.lower() == ".iso":
+                                has_depth2_disc = True
+                                break
+                        except OSError:
+                            continue
+
+                    if has_depth2_disc:
+                        for sub in sub_entries:
+                            sub_path = Path(sub.path)
+                            try:
+                                if sub.is_dir():
+                                    if _is_bdmv_root(sub_path):
+                                        sz, mt = _sum_bdmv_size_and_mtime(sub_path)
+                                        sources.append(
+                                            {
+                                                "id": _source_id(sub_path),
+                                                "name": sub.name,
+                                                "path": str(sub_path),
+                                                "kind": "bdmv",
+                                                "video_count": 1,
+                                                "size_bytes": sz,
+                                                "modified_at": mt,
+                                            }
+                                        )
+                                    else:
+                                        vc, sz, mt = _scan_folder_videos(sub_path)
+                                        if vc > 0:
+                                            sources.append(
+                                                {
+                                                    "id": _source_id(sub_path),
+                                                    "name": sub.name,
+                                                    "path": str(sub_path),
+                                                    "kind": "folder",
+                                                    "video_count": vc,
+                                                    "size_bytes": sz,
+                                                    "modified_at": mt,
+                                                }
+                                            )
+                                elif sub.is_file():
+                                    sub_ext = Path(sub.name).suffix.lower()
+                                    st = sub.stat()
+                                    if sub_ext == ".iso":
+                                        sources.append(
+                                            {
+                                                "id": _source_id(sub_path),
+                                                "name": Path(sub.name).stem,
+                                                "path": str(sub_path),
+                                                "kind": "iso",
+                                                "video_count": 1,
+                                                "size_bytes": st.st_size,
+                                                "modified_at": st.st_mtime,
+                                            }
+                                        )
+                                    elif (
+                                        sub_ext in VIDEO_EXTENSIONS
+                                        and sub_ext != ".mpls"
+                                    ):
+                                        sources.append(
+                                            {
+                                                "id": _source_id(sub_path),
+                                                "name": sub.name,
+                                                "path": str(sub_path),
+                                                "kind": "video",
+                                                "video_count": 1,
+                                                "size_bytes": st.st_size,
+                                                "modified_at": st.st_mtime,
+                                            }
+                                        )
+                            except OSError:
+                                continue
+                    else:
+                        vc, sz, mt = _scan_folder_videos(entry_path)
+                        if vc > 0:
+                            sources.append(
+                                {
+                                    "id": _source_id(entry_path),
+                                    "name": entry.name,
+                                    "path": str(entry_path),
+                                    "kind": "folder",
+                                    "video_count": vc,
+                                    "size_bytes": sz,
+                                    "modified_at": mt,
+                                }
+                            )
+            except OSError:
+                continue
+
+        return sources
+
+    def scan_media_sources(self) -> dict[str, Any]:
+        with self._lock:
+            return self.get_state(authenticated=True)
 
     def _makemkv_settings_conf_path(self) -> Path:
         return self._config_store.path.parent / "settings.conf"
@@ -202,12 +585,6 @@ class AppService:
         return self._settings.makemkv_key.strip() or read_makemkv_key(
             self._makemkv_settings_conf_path()
         )
-
-    def _pick_initial_preset_id(self) -> str:
-        ids = {p.id for p in self._presets}
-        if self._settings.default_preset_id in ids:
-            return self._settings.default_preset_id
-        return self._presets[0].id
 
     def _detect_tools_internal(self) -> ToolStatus:
         try:
@@ -220,20 +597,30 @@ class AppService:
             self._tool_status = self._detect_tools_internal()
             return self._serialize_tool_status(self._tool_status)
 
-    def get_active_preset(self) -> MuxPreset:
-        for preset in self._presets:
-            if preset.id == self._active_preset_id:
-                return preset
-        return self._presets[0]
-
     def _effective_preset(self) -> MuxPreset:
-        base = copy.deepcopy(self.get_active_preset())
-        if not base.output_dir and self._settings.output_dir:
-            base.output_dir = self._settings.output_dir
-        base.duplicate_policy = self._settings.duplicate_policy
-        return base
+        priority_key = _valid_priority_key(
+            self._setting_value("default_priority_key", DEFAULT_PRIORITY_KEY)
+        )
+        return MuxPreset(
+            id="default",
+            name=priority_key,
+            keep_original_audio=bool(
+                self._setting_value("keep_original_audio", True)
+            ),
+            keep_original_subs=bool(
+                self._setting_value("keep_original_subs", False)
+            ),
+            attach_fonts=bool(self._setting_value("attach_fonts", True)),
+            default_priority_key=priority_key,
+            duplicate_policy=self._settings.duplicate_policy,
+            output_dir=self.get_output_dir(),
+            filename_template="{name}",
+            drop_compat_audio=bool(self._setting_value("drop_compat_audio", True)),
+        )
 
-    def import_paths(self, raw_paths: list[str]) -> dict[str, Any]:
+    def import_paths(
+        self, raw_paths: list[str], *, replace: bool = True
+    ) -> dict[str, Any]:
         with self._lock:
             cleaned = [
                 os.path.normpath(p.strip())
@@ -245,9 +632,20 @@ class AppService:
             existing = [p for p in cleaned if os.path.exists(p)]
             if not existing:
                 raise ValueError("路径不存在")
-            for p in existing:
-                if p not in self._imported_paths:
-                    self._imported_paths.append(p)
+
+            if replace:
+                self._imported_paths = list(dict.fromkeys(existing))
+                self._probes.clear()
+                self._overrides_by_video.clear()
+                self._subtitle_assignments.clear()
+                self._plans_by_video.clear()
+                self._pending_subtitles.clear()
+                self._effective_bindings.clear()
+            else:
+                for p in existing:
+                    if p not in self._imported_paths:
+                        self._imported_paths.append(p)
+
             self._rebuild_match_and_plans()
             return self.get_state()
 
@@ -270,8 +668,37 @@ class AppService:
             self._effective_bindings.clear()
             return self.get_state()
 
+    def _apply_saved_playlist_overrides(self) -> None:
+        for video in self._inventory.videos:
+            if getattr(video, "source_type", "file") != "bdmv":
+                continue
+            ov = self._overrides_by_video.get(video.id)
+            pl_name = getattr(ov, "playlist_name", None) if ov is not None else None
+            if not pl_name:
+                continue
+            playlists = getattr(video, "playlists", None) or []
+            matched = next(
+                (
+                    p
+                    for p in playlists
+                    if p.playlist_name.lower() == pl_name.lower()
+                ),
+                None,
+            )
+            if matched is not None:
+                video.path = matched.playlist_path
+                if hasattr(video, "playlist_name"):
+                    video.playlist_name = matched.playlist_name
+                if hasattr(video, "duration_seconds"):
+                    video.duration_seconds = matched.duration_seconds
+                if hasattr(video, "size_bytes"):
+                    video.size_bytes = matched.size_bytes
+                if hasattr(video, "chapter_count"):
+                    video.chapter_count = matched.chapter_count
+
     def _rebuild_match_and_plans(self) -> None:
         self._inventory = self._sub_engine.scan_sources(list(self._imported_paths))
+        self._apply_saved_playlist_overrides()
         self._report = self._sub_engine.match_episodes(self._inventory)
         self._apply_assignments_and_build_plans()
 
@@ -344,13 +771,19 @@ class AppService:
 
         self._rebuild_all_plans()
 
+    def _safe_probe_video(self, video_path: str) -> MediaProbeResult:
+        try:
+            return self._mux_core.probe_video(video_path)
+        except (RuntimeError, OSError):
+            return MediaProbeResult(path=video_path)
+
     def _rebuild_all_plans(self) -> None:
         preset = self._effective_preset()
         new_plans: dict[str, EpisodePlan] = {}
         for video in self._inventory.videos:
             probe = self._probes.get(video.id)
-            if probe is None:
-                probe = self._mux_core.probe_video(video.path)
+            if probe is None or probe.path != video.path:
+                probe = self._safe_probe_video(video.path)
                 self._probes[video.id] = probe
             bindings = self._effective_bindings.get(video.id, [])
             override = self._overrides_by_video.get(video.id)
@@ -371,8 +804,8 @@ class AppService:
         if video is None:
             raise KeyError("未找到视频")
         probe = self._probes.get(video_id)
-        if probe is None:
-            probe = self._mux_core.probe_video(video.path)
+        if probe is None or probe.path != video.path:
+            probe = self._safe_probe_video(video.path)
             self._probes[video_id] = probe
         plan = self._mux_core.build_episode_plan(
             video=video,
@@ -430,11 +863,54 @@ class AppService:
         self, video_id: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
         with self._lock:
-            if not any(v.id == video_id for v in self._inventory.videos):
+            video = next((v for v in self._inventory.videos if v.id == video_id), None)
+            if video is None:
                 raise KeyError("未找到视频")
             override = self._overrides_by_video.setdefault(
                 video_id, EpisodeOverride(video_id=video_id)
             )
+
+            if "playlist_name" in payload and payload["playlist_name"] is not None:
+                req_pl = str(payload["playlist_name"]).strip()
+                if req_pl and getattr(video, "source_type", "file") == "bdmv":
+                    playlists = getattr(video, "playlists", None) or []
+                    matched_pl = next(
+                        (
+                            p
+                            for p in playlists
+                            if p.playlist_name.lower() == req_pl.lower()
+                        ),
+                        None,
+                    )
+                    if matched_pl is None:
+                        raise ValueError("未找到播放列表")
+                    old_path = video.path
+                    if hasattr(override, "playlist_name"):
+                        override.playlist_name = matched_pl.playlist_name
+                    video.path = matched_pl.playlist_path
+                    if hasattr(video, "playlist_name"):
+                        video.playlist_name = matched_pl.playlist_name
+                    if hasattr(video, "duration_seconds"):
+                        video.duration_seconds = matched_pl.duration_seconds
+                    if hasattr(video, "size_bytes"):
+                        video.size_bytes = matched_pl.size_bytes
+                    if hasattr(video, "chapter_count"):
+                        video.chapter_count = matched_pl.chapter_count
+                    if old_path != matched_pl.playlist_path:
+                        for emb_key in [
+                            k
+                            for k in override.track_overrides
+                            if k.startswith("emb:")
+                        ]:
+                            override.track_overrides.pop(emb_key, None)
+                        override.track_order = [
+                            k
+                            for k in override.track_order
+                            if not k.startswith("emb:")
+                        ]
+                    self._probes[video_id] = self._safe_probe_video(
+                        matched_pl.playlist_path
+                    )
 
             if "output_name" in payload:
                 val = payload["output_name"]
@@ -523,7 +999,7 @@ class AppService:
 
             probe = self._probes.get(video_id)
             if probe is None:
-                probe = self._mux_core.probe_video(video.path)
+                probe = self._safe_probe_video(video.path)
                 self._probes[video_id] = probe
 
             parsed = parse_bdinfo(raw_text)
@@ -610,9 +1086,34 @@ class AppService:
 
     def reset_episode_override(self, video_id: str) -> dict[str, Any]:
         with self._lock:
-            if not any(v.id == video_id for v in self._inventory.videos):
+            video = next((v for v in self._inventory.videos if v.id == video_id), None)
+            if video is None:
                 raise KeyError("未找到视频")
             self._overrides_by_video.pop(video_id, None)
+            if getattr(video, "source_type", "file") == "bdmv":
+                playlists = getattr(video, "playlists", None) or []
+                if playlists:
+                    main_pl = next(
+                        (
+                            p
+                            for p in playlists
+                            if getattr(p, "is_main_feature", False)
+                        ),
+                        playlists[0],
+                    )
+                    if video.path != main_pl.playlist_path:
+                        video.path = main_pl.playlist_path
+                        if hasattr(video, "playlist_name"):
+                            video.playlist_name = main_pl.playlist_name
+                        if hasattr(video, "duration_seconds"):
+                            video.duration_seconds = main_pl.duration_seconds
+                        if hasattr(video, "size_bytes"):
+                            video.size_bytes = main_pl.size_bytes
+                        if hasattr(video, "chapter_count"):
+                            video.chapter_count = main_pl.chapter_count
+                        self._probes[video_id] = self._safe_probe_video(
+                            main_pl.playlist_path
+                        )
             to_drop = [
                 sub_id
                 for sub_id, (assigned_vid, _) in self._subtitle_assignments.items()
@@ -820,68 +1321,6 @@ class AppService:
         self._queue.clear_completed()
         return self.get_state()
 
-    def select_preset(self, preset_id: str) -> dict[str, Any]:
-        with self._lock:
-            preset = next((p for p in self._presets if p.id == preset_id), None)
-            if preset is None:
-                raise KeyError("未找到预设")
-            self._active_preset_id = preset.id
-            self._settings.default_preset_id = preset.id
-            self._settings.duplicate_policy = preset.duplicate_policy
-            if preset.output_dir:
-                self._settings.output_dir = preset.output_dir
-            self._settings = self._config_store.save_settings(self._settings)
-            self._sync_settings_to_core()
-            if self._inventory.videos:
-                self._rebuild_all_plans()
-            return self.get_state()
-
-    def save_preset(self, payload: dict[str, Any]) -> dict[str, Any]:
-        with self._lock:
-            name = str(payload.get("name", "")).strip()
-            if not name:
-                raise ValueError("请输入预设名称")
-            preset_id = str(payload.get("id", "")).strip() or uuid.uuid4().hex[:8]
-            preset = MuxPreset(
-                id=preset_id,
-                name=name,
-                keep_original_audio=bool(payload.get("keep_original_audio", True)),
-                keep_original_subs=bool(payload.get("keep_original_subs", False)),
-                attach_fonts=bool(payload.get("attach_fonts", True)),
-                default_priority_key=_valid_priority_key(
-                    payload.get("default_priority_key", DEFAULT_PRIORITY_KEY)
-                ),
-                duplicate_policy=_valid_duplicate_policy(
-                    payload.get("duplicate_policy", "rename")
-                ),
-                output_dir=str(payload.get("output_dir", "")).strip(),
-                filename_template=str(payload.get("filename_template", "{name}")).strip()
-                or "{name}",
-                drop_compat_audio=bool(payload.get("drop_compat_audio", True)),
-            )
-            self._config_store.save_preset(preset)
-            self._presets = self._config_store.list_presets()
-            if preset_id == self._active_preset_id and self._inventory.videos:
-                self._rebuild_all_plans()
-            return self.get_state()
-
-    def delete_preset(self, preset_id: str) -> dict[str, Any]:
-        with self._lock:
-            if preset_id == DEFAULT_PRESET_ID:
-                raise ValueError("默认预设不可删除")
-            deleted = self._config_store.delete_preset(preset_id)
-            if not deleted:
-                raise KeyError("未找到预设")
-            self._presets = self._config_store.list_presets()
-            self._settings = self._config_store.get_settings()
-            if self._active_preset_id == preset_id:
-                self._active_preset_id = self._presets[0].id
-                self._settings.default_preset_id = self._active_preset_id
-                self._settings = self._config_store.save_settings(self._settings)
-            if self._inventory.videos:
-                self._rebuild_all_plans()
-            return self.get_state()
-
     def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             if "mkvmerge_path" in payload:
@@ -894,10 +1333,36 @@ class AppService:
                 self._settings.duplicate_policy = _valid_duplicate_policy(
                     payload["duplicate_policy"]
                 )
-            if "output_dir" in payload:
-                self._settings.output_dir = str(payload["output_dir"] or "").strip()
-            if "input_dir" in payload:
-                self._settings.input_dir = str(payload["input_dir"] or "").strip()
+
+            if _is_container_mode():
+                self._settings.input_dir = self.get_input_dir()
+                self._settings.output_dir = self.get_output_dir()
+            else:
+                if "output_dir" in payload:
+                    self._settings.output_dir = str(payload["output_dir"] or "").strip()
+                if "input_dir" in payload:
+                    self._settings.input_dir = str(payload["input_dir"] or "").strip()
+
+            if "default_priority_key" in payload:
+                self._set_setting_value(
+                    "default_priority_key",
+                    _valid_priority_key(payload["default_priority_key"]),
+                )
+            if "keep_original_audio" in payload:
+                self._set_setting_value(
+                    "keep_original_audio", bool(payload["keep_original_audio"])
+                )
+            if "keep_original_subs" in payload:
+                self._set_setting_value(
+                    "keep_original_subs", bool(payload["keep_original_subs"])
+                )
+            if "attach_fonts" in payload:
+                self._set_setting_value("attach_fonts", bool(payload["attach_fonts"]))
+            if "drop_compat_audio" in payload:
+                self._set_setting_value(
+                    "drop_compat_audio", bool(payload["drop_compat_audio"])
+                )
+
             if "makemkv_key" in payload:
                 raw_mk = str(payload["makemkv_key"] or "").strip()
                 if raw_mk:
@@ -916,12 +1381,16 @@ class AppService:
                 if raw_pw.strip():
                     self._settings.password_hash = hash_password(raw_pw)
                     self._settings.auth_setup_done = True
-            if "default_preset_id" in payload:
-                pid = str(payload["default_preset_id"] or "")
-                if any(p.id == pid for p in self._presets):
-                    self._settings.default_preset_id = pid
 
-            self._settings = self._config_store.save_settings(self._settings)
+            saved = self._config_store.save_settings(self._settings)
+            self._settings = saved
+            for key, val in self._extra_settings.items():
+                if hasattr(self._settings, key):
+                    setattr(self._settings, key, val)
+            if _is_container_mode():
+                self._settings.input_dir = self.get_input_dir()
+                self._settings.output_dir = self.get_output_dir()
+
             self._sync_settings_to_core()
             self._tool_status = self._detect_tools_internal()
             if self._inventory.videos:
@@ -942,13 +1411,31 @@ class AppService:
         with self._lock:
             sub_assets = {s.id: s for s in self._inventory.subtitles}
             videos_summary = [
-                {"id": v.id, "filename": v.filename, "clean_title": v.clean_title}
+                {
+                    "id": v.id,
+                    "filename": v.filename,
+                    "clean_title": v.clean_title,
+                    "source_type": getattr(v, "source_type", "file") or "file",
+                    "project_name": getattr(v, "project_name", "") or v.clean_title,
+                    "playlist_name": getattr(v, "playlist_name", "") or "",
+                }
                 for v in self._inventory.videos
             ]
             settings_dict = asdict(self._settings)
             settings_dict.pop("password_hash", None)
             settings_dict.pop("makemkv_key", None)
             settings_dict.pop("makemkv_key_source", None)
+            settings_dict["input_dir"] = self.get_input_dir()
+            settings_dict["output_dir"] = self.get_output_dir()
+            for key, default in (
+                ("default_priority_key", DEFAULT_PRIORITY_KEY),
+                ("keep_original_audio", True),
+                ("keep_original_subs", False),
+                ("attach_fonts", True),
+                ("drop_compat_audio", True),
+            ):
+                settings_dict[key] = self._setting_value(key, default)
+
             eff_key = self._effective_makemkv_key()
             eff_source = (
                 self._settings.makemkv_key_source
@@ -957,6 +1444,8 @@ class AppService:
             )
             return {
                 "imported_paths": list(self._imported_paths),
+                "fixed_dirs": _is_container_mode(),
+                "media_sources": self.list_media_sources(),
                 "tools": self._serialize_tool_status(self._tool_status),
                 "settings": settings_dict,
                 "auth": self._auth.get_status(
@@ -964,8 +1453,6 @@ class AppService:
                 ),
                 "makemkv_key_configured": bool(eff_key),
                 "makemkv_key_kind": classify_makemkv_key(eff_key, source=eff_source),
-                "presets": [asdict(p) for p in self._presets],
-                "active_preset_id": self._active_preset_id,
                 "priority_keys": list(DEFAULT_PRIORITY_PRESETS.keys()),
                 "language_labels": list(LANGUAGE_LABELS),
                 "videos": videos_summary,
@@ -996,14 +1483,70 @@ class AppService:
             "status_text": "已就绪" if status.mkvmerge_available else "缺少 mkvmerge",
         }
 
-    def _serialize_group(self, group: EpisodeMatchGroup) -> dict[str, Any]:
+    @staticmethod
+    def _serialize_playlists(video: VideoAsset) -> list[dict[str, Any]]:
+        playlists = getattr(video, "playlists", None) or []
+        return [
+            {
+                "playlist_name": pl.playlist_name,
+                "duration_seconds": float(getattr(pl, "duration_seconds", 0.0) or 0.0),
+                "size_bytes": int(getattr(pl, "size_bytes", 0) or 0),
+                "chapter_count": int(getattr(pl, "chapter_count", 0) or 0),
+                "is_main_feature": bool(getattr(pl, "is_main_feature", False)),
+            }
+            for pl in playlists
+        ]
+
+    def _video_media_meta(self, video: VideoAsset) -> dict[str, Any]:
+        probe = self._probes.get(video.id)
+        source_type = getattr(video, "source_type", "file") or "file"
+        project_name = (
+            getattr(video, "project_name", "")
+            or video.clean_title
+            or Path(video.filename).stem
+        )
+        playlist_name = getattr(video, "playlist_name", "") or ""
+        duration_ms = probe.duration_ms if probe is not None else None
+        duration_seconds = float(getattr(video, "duration_seconds", 0.0) or 0.0)
+        if duration_seconds <= 0.0 and duration_ms:
+            duration_seconds = duration_ms / 1000.0
+        size_bytes = int(getattr(video, "size_bytes", 0) or 0)
+        if size_bytes <= 0 and source_type == "file":
+            try:
+                size_bytes = os.path.getsize(video.path)
+            except OSError:
+                size_bytes = 0
+        chapter_count = int(getattr(video, "chapter_count", 0) or 0)
+        resolution = (probe.resolution if probe is not None else "") or ""
+        video_codec = (probe.video_codec if probe is not None else "") or ""
+        if not video_codec and probe is not None:
+            v_track = next(
+                (t for t in probe.tracks if t.track_type == "video"), None
+            )
+            if v_track is not None:
+                video_codec = v_track.codec_label or v_track.codec or ""
+        hdr_type = (probe.hdr_type if probe is not None else "") or ""
+        container = (probe.container if probe is not None else "") or ""
         return {
-            "group_key": group.group_key,
-            "group_name": group.group_name,
-            "matched_count": group.matched_count,
-            "total_videos": group.total_videos,
-            "ambiguous_count": group.ambiguous_count,
-            "videos": [
+            "source_type": source_type,
+            "project_name": project_name,
+            "playlist_name": playlist_name,
+            "duration_seconds": duration_seconds,
+            "duration_ms": duration_ms,
+            "size_bytes": size_bytes,
+            "chapter_count": chapter_count,
+            "resolution": resolution,
+            "video_codec": video_codec,
+            "hdr_type": hdr_type,
+            "container": container,
+            "playlists": self._serialize_playlists(video),
+        }
+
+    def _serialize_group(self, group: EpisodeMatchGroup) -> dict[str, Any]:
+        videos_out: list[dict[str, Any]] = []
+        for v in group.videos:
+            meta = self._video_media_meta(v)
+            videos_out.append(
                 {
                     "id": v.id,
                     "filename": v.filename,
@@ -1011,13 +1554,20 @@ class AppService:
                     "clean_title": v.clean_title,
                     "episode": v.episode_key.episode,
                     "kind": v.episode_key.kind,
+                    **meta,
                     "bindings": [
                         self._serialize_binding(b)
                         for b in group.bindings_by_video.get(v.id, [])
                     ],
                 }
-                for v in group.videos
-            ],
+            )
+        return {
+            "group_key": group.group_key,
+            "group_name": group.group_name,
+            "matched_count": group.matched_count,
+            "total_videos": group.total_videos,
+            "ambiguous_count": group.ambiguous_count,
+            "videos": videos_out,
         }
 
     @staticmethod
@@ -1062,9 +1612,17 @@ class AppService:
         }
 
     def _serialize_plan(self, plan: EpisodePlan) -> dict[str, Any]:
+        meta = self._video_media_meta(plan.video)
+        display_title = (
+            meta["project_name"]
+            if meta["source_type"] == "bdmv"
+            else plan.video.filename
+        )
         return {
             "video_id": plan.video.id,
             "video_filename": plan.video.filename,
+            "display_title": display_title,
+            **meta,
             "output_dir": plan.output_dir,
             "output_filename": plan.output_filename,
             "output_path": plan.output_path,
@@ -1079,6 +1637,7 @@ class AppService:
         return {
             "video_id": override.video_id,
             "output_name": override.output_name,
+            "playlist_name": getattr(override, "playlist_name", None),
             "keep_original_audio": override.keep_original_audio,
             "keep_original_subs": override.keep_original_subs,
             "attach_fonts": override.attach_fonts,
@@ -1087,14 +1646,47 @@ class AppService:
 
     @staticmethod
     def _serialize_job(job: MuxJob) -> dict[str, Any]:
+        out_filename = job.plan.output_filename or (
+            os.path.basename(job.output_path) if job.output_path else ""
+        )
+        out_stem = (
+            out_filename[:-4]
+            if out_filename.lower().endswith(".mkv")
+            else out_filename
+        )
+        video = job.plan.video
+        project_name = getattr(video, "project_name", "") or ""
+        playlist_name = getattr(video, "playlist_name", "") or ""
+        source_type = getattr(video, "source_type", "file") or "file"
+
+        raw_title = (job.title or "").strip()
+        if raw_title.lower().endswith(".mkv"):
+            raw_title = raw_title[:-4]
+
+        if (
+            not raw_title
+            or raw_title.lower().endswith(".mpls")
+            or re.fullmatch(r"\d{5}", raw_title)
+        ):
+            clean_title = (
+                out_stem
+                if out_stem and not re.fullmatch(r"\d{5}", out_stem)
+                else (project_name or video.clean_title or out_stem or video.filename)
+            )
+        else:
+            clean_title = raw_title
+
         return {
             "job_id": job.job_id,
             "group_key": job.group_key,
             "video_id": job.video_id,
-            "title": job.title,
+            "title": clean_title,
+            "output_filename": out_filename,
+            "playlist_name": playlist_name,
+            "source_type": source_type,
             "status": job.status,
             "progress": job.progress,
-            "output_path": job.output_path,
+            "output_path": job.output_path or job.plan.output_path,
             "error_message": job.error_message,
         }
 

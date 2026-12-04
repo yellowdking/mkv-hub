@@ -2,9 +2,7 @@ const state = {
   data: null,
   selectedGroupKey: null,
   selectedVideoId: null,
-  editingPresetId: null,
   pollTimer: null,
-  importPathSeeded: false,
   authMode: null,
   makemkvUnlockClicks: 0,
   makemkvUnlockTimer: null,
@@ -12,6 +10,7 @@ const state = {
 
 const fsState = {
   mode: "folder",
+  browseKind: "media",
   targetInputId: null,
   currentPath: "",
   parentPath: null,
@@ -19,21 +18,30 @@ const fsState = {
 };
 
 const FS_TITLES = {
-  folder: "选择文件夹",
-  files: "选择文件",
-  output_dir: "选择输出目录",
+  folder: "选择目录",
+  files: "添加字幕",
+  output_dir: "选择目录",
+};
+
+const SOURCE_KIND_LABELS = {
+  bdmv: "BDMV",
+  iso: "ISO",
+  folder: "剧集",
+  video: "视频",
 };
 
 const TYPE_LABELS = {
   video: "视频",
-  audio: "音轨",
+  audio: "音频",
   subtitle: "字幕",
 };
 
 const SOURCE_LABELS = {
-  embedded: "内嵌",
+  embedded: "内封",
   external: "外挂",
 };
+
+const SUB_EXTS = new Set([".ass", ".ssa", ".srt", ".vtt", ".sup", ".idx", ".sub"]);
 
 function $(id) {
   return document.getElementById(id);
@@ -54,6 +62,43 @@ function showToast(msg, kind = "error") {
     el.classList.remove("ok");
     el.classList.add("hidden");
   }, 3500);
+}
+
+function formatBytes(bytes) {
+  const num = Number(bytes || 0);
+  if (!Number.isFinite(num) || num <= 0) return "";
+  const gb = num / (1024 * 1024 * 1024);
+  if (gb >= 1) return `${gb.toFixed(1)} GB`;
+  const mb = num / (1024 * 1024);
+  if (mb >= 1) return `${mb.toFixed(1)} MB`;
+  const kb = num / 1024;
+  return `${Math.max(1, Math.round(kb))} KB`;
+}
+
+function formatDuration(seconds) {
+  const sec = Math.round(Number(seconds || 0));
+  if (!Number.isFinite(sec) || sec <= 0) return "";
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(h)}:${pad(m)}:${pad(s)}`;
+}
+
+function normPath(p) {
+  return String(p || "")
+    .replace(/\\/g, "/")
+    .replace(/\/+$/, "")
+    .toLowerCase();
+}
+
+function inferSubFormat(track) {
+  if (track.codec_label) return track.codec_label;
+  const m = /\.([a-z0-9]+)$/i.exec(track.filename || "");
+  if (!m) return "";
+  const ext = m[1].toUpperCase();
+  if (ext === "SUP") return "PGS";
+  return ext;
 }
 
 async function api(url, method = "GET", body = null) {
@@ -164,20 +209,104 @@ function renderTopbar() {
   badge.classList.toggle("hidden", activeCount === 0);
 }
 
-function renderPresetSelect() {
-  const select = $("select-preset");
-  const presets = state.data?.presets || [];
-  const activeId = state.data?.active_preset_id;
-  select.innerHTML = "";
-  for (const preset of presets) {
+function populatePrioritySelect(selectEl, selectedKey) {
+  const priorities = state.data?.priority_keys || [];
+  selectEl.innerHTML = "";
+  for (const key of priorities) {
     const opt = document.createElement("option");
-    opt.value = preset.id;
-    opt.textContent = preset.name;
-    if (preset.id === activeId) {
+    opt.value = key;
+    opt.textContent = key;
+    if (key === selectedKey) {
       opt.selected = true;
     }
-    select.appendChild(opt);
+    selectEl.appendChild(opt);
   }
+}
+
+function renderToolbarControls() {
+  const prioKey = state.data?.settings?.default_priority_key || "双语优先";
+  populatePrioritySelect($("select-priority"), prioKey);
+  $("btn-start-mux").disabled = !(state.data?.videos?.length > 0);
+}
+
+function renderContextStrip() {
+  const strip = $("context-strip");
+  const vid = state.selectedVideoId;
+  const plan = vid ? state.data?.plans_by_video?.[vid] : null;
+  if (!plan) {
+    strip.classList.add("hidden");
+    return;
+  }
+  strip.classList.remove("hidden");
+
+  const allVideos = state.data?.videos || [];
+  const isBdmv = plan.source_type === "bdmv";
+  const projName = isBdmv
+    ? plan.project_name || plan.display_title || plan.output_filename
+    : allVideos.length > 1
+    ? (state.data?.groups || []).find((g) => g.group_key === state.selectedGroupKey)
+        ?.group_name || plan.project_name || plan.video_filename
+    : plan.project_name || plan.video_filename;
+
+  $("sum-project-name").textContent = projName;
+  $("sum-project-badge").textContent = isBdmv
+    ? "BDMV"
+    : allVideos.length > 1
+    ? "剧集"
+    : "视频";
+
+  const specParts = [];
+  if (plan.resolution) specParts.push(plan.resolution);
+  if (plan.video_codec) specParts.push(plan.video_codec);
+  if (plan.hdr_type) specParts.push(plan.hdr_type);
+  const durStr = formatDuration(plan.duration_seconds);
+  if (durStr) specParts.push(durStr);
+  const sizeStr = formatBytes(plan.size_bytes);
+  if (sizeStr) specParts.push(sizeStr);
+  $("sum-video-spec").textContent = specParts.length ? specParts.join(" · ") : "-";
+
+  const listLabel = $("sum-list-label");
+  const listBody = $("sum-list-body");
+  listBody.innerHTML = "";
+  const playlists = plan.playlists || [];
+  if (isBdmv && playlists.length > 0) {
+    listLabel.textContent = "播放列表";
+    const sel = document.createElement("select");
+    sel.id = "select-bdmv-playlist";
+    sel.className = "select summary-select";
+    for (const pl of playlists) {
+      const opt = document.createElement("option");
+      opt.value = pl.playlist_name;
+      const parts = [pl.playlist_name];
+      const d = formatDuration(pl.duration_seconds);
+      if (d) parts.push(d);
+      const sz = formatBytes(pl.size_bytes);
+      if (sz) parts.push(sz);
+      if (pl.chapter_count > 0) parts.push(`${pl.chapter_count}章`);
+      opt.textContent = parts.join(" · ");
+      if (pl.playlist_name === plan.playlist_name) {
+        opt.selected = true;
+      }
+      sel.appendChild(opt);
+    }
+    sel.addEventListener("change", async () => {
+      try {
+        const res = await api("/api/episode/override", "POST", {
+          video_id: vid,
+          playlist_name: sel.value,
+        });
+        applyState(res.data);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+    listBody.appendChild(sel);
+  } else {
+    listLabel.textContent = "剧集";
+    listBody.textContent = `共 ${allVideos.length || 1} 集`;
+  }
+
+  $("sum-output-path").textContent = plan.output_path || "-";
 }
 
 function renderPending() {
@@ -222,7 +351,8 @@ function renderPending() {
     for (const v of videos) {
       const opt = document.createElement("option");
       opt.value = v.id;
-      opt.textContent = v.filename;
+      opt.textContent =
+        v.source_type === "bdmv" ? v.project_name || v.clean_title : v.filename;
       if (item.video_id === v.id) {
         opt.selected = true;
       }
@@ -251,54 +381,122 @@ function renderPending() {
   }
 }
 
+function renderMediaSources() {
+  const sources = state.data?.media_sources || [];
+  const importedNorm = new Set(
+    (state.data?.imported_paths || []).map((p) => normPath(p))
+  );
+  $("media-source-count").textContent = String(sources.length);
+
+  const list = $("media-source-list");
+  list.innerHTML = "";
+  if (!sources.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty-inline";
+    empty.textContent = "暂无片源";
+    list.appendChild(empty);
+    return;
+  }
+
+  for (const src of sources) {
+    const card = document.createElement("div");
+    card.className = "source-card";
+    if (importedNorm.has(normPath(src.path))) {
+      card.classList.add("active");
+    }
+
+    const top = document.createElement("div");
+    top.className = "source-top";
+
+    const name = document.createElement("span");
+    name.className = "source-name";
+    name.textContent = src.name;
+    name.title = src.name;
+    top.appendChild(name);
+
+    const badge = document.createElement("span");
+    badge.className =
+      src.kind === "bdmv" ? "badge accent-badge" : "badge";
+    badge.textContent = SOURCE_KIND_LABELS[src.kind] || src.kind;
+    top.appendChild(badge);
+    card.appendChild(top);
+
+    const metaParts = [];
+    const sz = formatBytes(src.size_bytes);
+    if (sz) metaParts.push(sz);
+    if (src.kind === "folder" && src.video_count > 0) {
+      metaParts.push(`${src.video_count} 集`);
+    }
+    if (metaParts.length) {
+      const meta = document.createElement("div");
+      meta.className = "source-meta";
+      meta.textContent = metaParts.join(" · ");
+      card.appendChild(meta);
+    }
+
+    card.addEventListener("click", async () => {
+      try {
+        const res = await api("/api/import", "POST", {
+          paths: [src.path],
+          replace: true,
+        });
+        applyState(res.data);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    list.appendChild(card);
+  }
+}
+
 function renderGroups() {
   const groups = state.data?.groups || [];
-  const dropzone = $("dropzone");
-  const split = $("workbench-split");
-  dropzone.classList.toggle("compact", groups.length > 0);
-  split.classList.toggle("hidden", groups.length === 0);
-
+  const allVideos = state.data?.videos || [];
+  const epSection = $("episode-section");
   const list = $("group-list");
   list.innerHTML = "";
+
+  if (allVideos.length <= 1) {
+    epSection.classList.add("hidden");
+    return;
+  }
+  epSection.classList.remove("hidden");
+  $("episode-count-badge").textContent = String(allVideos.length);
+
   const plansByVideo = state.data?.plans_by_video || {};
 
   for (const group of groups) {
     const card = document.createElement("div");
     card.className = "group-card";
 
-    const head = document.createElement("div");
-    head.className = "group-head";
-    head.addEventListener("click", () => {
-      state.selectedGroupKey = group.group_key;
-      if (group.videos.length) {
-        state.selectedVideoId = group.videos[0].id;
-      }
-      renderGroups();
-      renderInspector();
-    });
+    if (groups.length > 1) {
+      const head = document.createElement("div");
+      head.className = "group-head";
+      head.addEventListener("click", () => {
+        state.selectedGroupKey = group.group_key;
+        if (group.videos.length) {
+          state.selectedVideoId = group.videos[0].id;
+        }
+        renderContextStrip();
+        renderGroups();
+        renderInspector();
+      });
 
-    const title = document.createElement("span");
-    title.className = "group-title";
-    title.textContent = group.group_name;
-    head.appendChild(title);
+      const title = document.createElement("span");
+      title.className = "group-title";
+      title.textContent = group.group_name;
+      head.appendChild(title);
 
-    const badges = document.createElement("div");
-    badges.className = "group-badges";
-    const mBadge = document.createElement("span");
-    mBadge.className =
-      group.matched_count === group.total_videos && group.total_videos > 0
-        ? "badge ok"
-        : "badge";
-    mBadge.textContent = `已匹配 ${group.matched_count}/${group.total_videos}`;
-    badges.appendChild(mBadge);
-    if (group.ambiguous_count > 0) {
-      const aBadge = document.createElement("span");
-      aBadge.className = "badge warn";
-      aBadge.textContent = `待确认 ${group.ambiguous_count}`;
-      badges.appendChild(aBadge);
+      const mBadge = document.createElement("span");
+      mBadge.className =
+        group.matched_count === group.total_videos && group.total_videos > 0
+          ? "badge ok"
+          : "badge";
+      mBadge.textContent = `${group.matched_count}/${group.total_videos}`;
+      head.appendChild(mBadge);
+      card.appendChild(head);
     }
-    head.appendChild(badges);
-    card.appendChild(head);
 
     const epList = document.createElement("div");
     epList.className = "ep-list";
@@ -311,13 +509,15 @@ function renderGroups() {
       item.addEventListener("click", () => {
         state.selectedGroupKey = group.group_key;
         state.selectedVideoId = v.id;
+        renderContextStrip();
         renderGroups();
         renderInspector();
       });
 
       const name = document.createElement("span");
       name.className = "ep-item-name";
-      name.textContent = v.filename;
+      name.textContent =
+        v.source_type === "bdmv" ? v.project_name || v.clean_title : v.filename;
       item.appendChild(name);
 
       const plan = plansByVideo[v.id];
@@ -337,24 +537,90 @@ function renderGroups() {
       }
       const hasAmb = (v.bindings || []).some((b) => b.status === "ambiguous");
       const hasConf = (v.bindings || []).some((b) => b.status === "confirmed");
-      const st = document.createElement("span");
       if (hasAmb) {
+        const st = document.createElement("span");
         st.className = "badge warn";
         st.textContent = "待确认";
+        rightBadges.appendChild(st);
       } else if (hasConf) {
+        const st = document.createElement("span");
         st.className = "badge ok";
         st.textContent = "已匹配";
-      } else {
-        st.className = "badge";
-        st.textContent = "未匹配";
+        rightBadges.appendChild(st);
       }
-      rightBadges.appendChild(st);
       item.appendChild(rightBadges);
       epList.appendChild(item);
     }
     card.appendChild(epList);
     list.appendChild(card);
   }
+}
+
+function buildOrderButtons(vid, allTracks, typeTracks, idxInType) {
+  const orderBox = document.createElement("div");
+  orderBox.className = "order-btns";
+
+  const btnUp = document.createElement("button");
+  btnUp.type = "button";
+  btnUp.className = "btn small";
+  btnUp.textContent = "↑";
+  btnUp.disabled = idxInType === 0;
+  btnUp.addEventListener("click", () =>
+    moveTrackWithinType(vid, allTracks, typeTracks, idxInType, -1)
+  );
+  orderBox.appendChild(btnUp);
+
+  const btnDown = document.createElement("button");
+  btnDown.type = "button";
+  btnDown.className = "btn small";
+  btnDown.textContent = "↓";
+  btnDown.disabled = idxInType === typeTracks.length - 1;
+  btnDown.addEventListener("click", () =>
+    moveTrackWithinType(vid, allTracks, typeTracks, idxInType, 1)
+  );
+  orderBox.appendChild(btnDown);
+
+  return orderBox;
+}
+
+function buildLangSelect(vid, track, languages) {
+  const selLang = document.createElement("select");
+  selLang.className = "select";
+  for (const label of languages) {
+    const opt = document.createElement("option");
+    opt.value = label;
+    opt.textContent = label;
+    if (label === track.language_label) {
+      opt.selected = true;
+    }
+    selLang.appendChild(opt);
+  }
+  selLang.addEventListener("change", () =>
+    patchTrack(vid, track.track_key, { language_label: selLang.value })
+  );
+  return selLang;
+}
+
+function buildTrackNameInput(vid, track) {
+  const inpName = document.createElement("input");
+  inpName.type = "text";
+  inpName.className = "input track-name-input";
+  inpName.placeholder = "轨道名";
+  inpName.value = track.track_name || "";
+  inpName.addEventListener("change", () =>
+    patchTrack(vid, track.track_key, { track_name: inpName.value })
+  );
+  return inpName;
+}
+
+function renderEmptyRow(tbody, colSpan, text) {
+  const tr = document.createElement("tr");
+  const td = document.createElement("td");
+  td.colSpan = colSpan;
+  td.style.color = "var(--muted)";
+  td.textContent = text;
+  tr.appendChild(td);
+  tbody.appendChild(tr);
 }
 
 function renderInspector() {
@@ -370,105 +636,131 @@ function renderInspector() {
   empty.classList.add("hidden");
   body.classList.remove("hidden");
 
-  $("ep-source-name").textContent = plan.video_filename;
+  const titleText =
+    plan.source_type === "bdmv"
+      ? plan.project_name || plan.display_title || plan.output_filename
+      : plan.display_title || plan.video_filename;
+  $("ep-source-name").textContent = titleText;
   $("ep-conflict-badge").classList.toggle("hidden", !plan.duplicate_conflict);
 
-  const ov = state.data?.overrides_by_video?.[vid] || {};
-  const preset = (state.data?.presets || []).find(
-    (p) => p.id === state.data?.active_preset_id
+  const currentGroup = (state.data?.groups || []).find(
+    (g) => g.group_key === state.selectedGroupKey
   );
+  const isMultiEp = (currentGroup?.videos?.length || 0) > 1;
+  $("btn-group-sync").classList.toggle("hidden", !isMultiEp);
+
+  const ov = state.data?.overrides_by_video?.[vid] || {};
+  const settings = state.data?.settings || {};
   $("input-ep-output-name").value = ov.output_name ?? plan.output_filename;
   $("chk-keep-audio").checked =
-    ov.keep_original_audio ?? preset?.keep_original_audio ?? true;
+    ov.keep_original_audio ?? settings.keep_original_audio ?? true;
   $("chk-keep-subs").checked =
-    ov.keep_original_subs ?? preset?.keep_original_subs ?? false;
+    ov.keep_original_subs ?? settings.keep_original_subs ?? false;
   $("chk-attach-fonts").checked =
-    ov.attach_fonts ?? preset?.attach_fonts ?? true;
+    ov.attach_fonts ?? settings.attach_fonts ?? true;
+  $("chk-drop-compat").checked = Boolean(settings.drop_compat_audio ?? true);
 
-  const tbody = $("tracks-tbody");
-  tbody.innerHTML = "";
   const languages = state.data?.language_labels || [];
-  const tracks = plan.tracks || [];
+  const allTracks = plan.tracks || [];
+  const videoTracks = allTracks.filter((t) => t.track_type === "video");
+  const audioTracks = allTracks.filter((t) => t.track_type === "audio");
+  const subTracks = allTracks.filter((t) => t.track_type === "subtitle");
 
-  for (let idx = 0; idx < tracks.length; idx += 1) {
-    const track = tracks[idx];
-    const tr = document.createElement("tr");
-    if (!track.enabled) {
-      tr.classList.add("disabled-row");
+  $("count-video-tracks").textContent = String(videoTracks.length);
+  $("count-audio-tracks").textContent = String(audioTracks.length);
+  $("count-sub-tracks").textContent = String(subTracks.length);
+
+  // 1. 视频轨道
+  const vTbody = $("video-tracks-tbody");
+  vTbody.innerHTML = "";
+  if (!videoTracks.length) {
+    renderEmptyRow(vTbody, 5, "暂无视频轨");
+  } else {
+    for (const track of videoTracks) {
+      const tr = document.createElement("tr");
+      if (!track.enabled) tr.classList.add("disabled-row");
+
+      const tdKeep = document.createElement("td");
+      const chkKeep = document.createElement("input");
+      chkKeep.type = "checkbox";
+      chkKeep.checked = Boolean(track.enabled);
+      chkKeep.disabled = Boolean(track.disabled_reason);
+      chkKeep.addEventListener("change", () =>
+        patchTrack(vid, track.track_key, { enabled: chkKeep.checked })
+      );
+      tdKeep.appendChild(chkKeep);
+      tr.appendChild(tdKeep);
+
+      const tdSpec = document.createElement("td");
+      const specItems = [];
+      if (plan.resolution) specItems.push(plan.resolution);
+      const vCodec = track.codec_label || plan.video_codec;
+      if (vCodec) specItems.push(vCodec);
+      if (plan.hdr_type) specItems.push(plan.hdr_type);
+      const specBadge = document.createElement("span");
+      specBadge.className = "badge codec-badge";
+      specBadge.textContent = specItems.length ? specItems.join(" · ") : "视频";
+      tdSpec.appendChild(specBadge);
+      tr.appendChild(tdSpec);
+
+      const tdDur = document.createElement("td");
+      tdDur.textContent = formatDuration(plan.duration_seconds) || "-";
+      tr.appendChild(tdDur);
+
+      const tdSize = document.createElement("td");
+      tdSize.textContent = formatBytes(plan.size_bytes) || "-";
+      tr.appendChild(tdSize);
+
+      const tdName = document.createElement("td");
+      tdName.appendChild(buildTrackNameInput(vid, track));
+      tr.appendChild(tdName);
+
+      vTbody.appendChild(tr);
     }
+  }
 
-    // 保留
-    const tdKeep = document.createElement("td");
-    const chkKeep = document.createElement("input");
-    chkKeep.type = "checkbox";
-    chkKeep.checked = Boolean(track.enabled);
-    chkKeep.disabled = Boolean(track.disabled_reason);
-    chkKeep.addEventListener("change", () =>
-      patchTrack(vid, track.track_key, { enabled: chkKeep.checked })
-    );
-    tdKeep.appendChild(chkKeep);
-    tr.appendChild(tdKeep);
+  // 2. 音频轨道
+  const aTbody = $("audio-tracks-tbody");
+  aTbody.innerHTML = "";
+  if (!audioTracks.length) {
+    renderEmptyRow(aTbody, 7, "暂无音轨");
+  } else {
+    for (let idx = 0; idx < audioTracks.length; idx += 1) {
+      const track = audioTracks[idx];
+      const tr = document.createElement("tr");
+      if (!track.enabled) tr.classList.add("disabled-row");
 
-    // 类型
-    const tdType = document.createElement("td");
-    tdType.textContent = TYPE_LABELS[track.track_type] || track.track_type;
-    if (track.codec_label) {
+      const tdKeep = document.createElement("td");
+      const chkKeep = document.createElement("input");
+      chkKeep.type = "checkbox";
+      chkKeep.checked = Boolean(track.enabled);
+      chkKeep.disabled = Boolean(track.disabled_reason);
+      chkKeep.addEventListener("change", () =>
+        patchTrack(vid, track.track_key, { enabled: chkKeep.checked })
+      );
+      tdKeep.appendChild(chkKeep);
+      tr.appendChild(tdKeep);
+
+      const tdOrder = document.createElement("td");
+      tdOrder.appendChild(buildOrderButtons(vid, allTracks, audioTracks, idx));
+      tr.appendChild(tdOrder);
+
+      const tdCodec = document.createElement("td");
       const cb = document.createElement("span");
       cb.className = "badge codec-badge";
-      cb.textContent = track.codec_label;
-      tdType.appendChild(cb);
-    }
-    tr.appendChild(tdType);
+      cb.textContent = track.codec_label || "音频";
+      tdCodec.appendChild(cb);
+      tr.appendChild(tdCodec);
 
-    // 来源
-    const tdSrc = document.createElement("td");
-    tdSrc.textContent =
-      track.source === "external"
-        ? `${SOURCE_LABELS.external} ${track.filename}`
-        : SOURCE_LABELS.embedded;
-    tr.appendChild(tdSrc);
+      const tdLang = document.createElement("td");
+      tdLang.appendChild(buildLangSelect(vid, track, languages));
+      tr.appendChild(tdLang);
 
-    // 语言
-    const tdLang = document.createElement("td");
-    if (track.track_type === "video") {
-      tdLang.textContent = "-";
-    } else {
-      const selLang = document.createElement("select");
-      selLang.className = "select";
-      for (const label of languages) {
-        const opt = document.createElement("option");
-        opt.value = label;
-        opt.textContent = label;
-        if (label === track.language_label) {
-          opt.selected = true;
-        }
-        selLang.appendChild(opt);
-      }
-      selLang.addEventListener("change", () =>
-        patchTrack(vid, track.track_key, { language_label: selLang.value })
-      );
-      tdLang.appendChild(selLang);
-    }
-    tr.appendChild(tdLang);
+      const tdName = document.createElement("td");
+      tdName.appendChild(buildTrackNameInput(vid, track));
+      tr.appendChild(tdName);
 
-    // 轨道名
-    const tdName = document.createElement("td");
-    const inpName = document.createElement("input");
-    inpName.type = "text";
-    inpName.className = "input";
-    inpName.placeholder = "轨道名";
-    inpName.value = track.track_name || "";
-    inpName.addEventListener("change", () =>
-      patchTrack(vid, track.track_key, { track_name: inpName.value })
-    );
-    tdName.appendChild(inpName);
-    tr.appendChild(tdName);
-
-    // 默认
-    const tdDef = document.createElement("td");
-    if (track.track_type === "video") {
-      tdDef.textContent = "-";
-    } else {
+      const tdDef = document.createElement("td");
       const chkDef = document.createElement("input");
       chkDef.type = "checkbox";
       chkDef.checked = Boolean(track.is_default);
@@ -477,14 +769,96 @@ function renderInspector() {
         patchTrack(vid, track.track_key, { is_default: chkDef.checked })
       );
       tdDef.appendChild(chkDef);
-    }
-    tr.appendChild(tdDef);
+      tr.appendChild(tdDef);
 
-    // 强制
-    const tdForced = document.createElement("td");
-    if (track.track_type !== "subtitle") {
-      tdForced.textContent = "-";
-    } else {
+      const tdStatus = document.createElement("td");
+      if (track.disabled_reason) {
+        const sp = document.createElement("span");
+        sp.className = "badge warn";
+        sp.textContent = track.disabled_reason;
+        tdStatus.appendChild(sp);
+      }
+      tr.appendChild(tdStatus);
+
+      aTbody.appendChild(tr);
+    }
+  }
+
+  // 3. 字幕轨道
+  const sTbody = $("sub-tracks-tbody");
+  sTbody.innerHTML = "";
+  if (!subTracks.length) {
+    renderEmptyRow(sTbody, 8, "暂无字幕");
+  } else {
+    for (let idx = 0; idx < subTracks.length; idx += 1) {
+      const track = subTracks[idx];
+      const tr = document.createElement("tr");
+      if (!track.enabled) tr.classList.add("disabled-row");
+
+      const tdKeep = document.createElement("td");
+      const chkKeep = document.createElement("input");
+      chkKeep.type = "checkbox";
+      chkKeep.checked = Boolean(track.enabled);
+      chkKeep.disabled = Boolean(track.disabled_reason);
+      chkKeep.addEventListener("change", () =>
+        patchTrack(vid, track.track_key, { enabled: chkKeep.checked })
+      );
+      tdKeep.appendChild(chkKeep);
+      tr.appendChild(tdKeep);
+
+      const tdOrder = document.createElement("td");
+      tdOrder.appendChild(buildOrderButtons(vid, allTracks, subTracks, idx));
+      tr.appendChild(tdOrder);
+
+      const tdSrc = document.createElement("td");
+      const srcWrap = document.createElement("div");
+      srcWrap.className = "src-cell";
+
+      const srcBadge = document.createElement("span");
+      srcBadge.className =
+        track.source === "external" ? "badge accent-badge" : "badge";
+      srcBadge.textContent = SOURCE_LABELS[track.source] || track.source;
+      srcWrap.appendChild(srcBadge);
+
+      const fmt = inferSubFormat(track);
+      if (fmt) {
+        const fmtBadge = document.createElement("span");
+        fmtBadge.className = "badge codec-badge";
+        fmtBadge.textContent = fmt;
+        srcWrap.appendChild(fmtBadge);
+      }
+
+      if (track.source === "external" && track.filename) {
+        const fn = document.createElement("span");
+        fn.className = "src-filename";
+        fn.textContent = track.filename;
+        fn.title = track.filename;
+        srcWrap.appendChild(fn);
+      }
+
+      tdSrc.appendChild(srcWrap);
+      tr.appendChild(tdSrc);
+
+      const tdLang = document.createElement("td");
+      tdLang.appendChild(buildLangSelect(vid, track, languages));
+      tr.appendChild(tdLang);
+
+      const tdName = document.createElement("td");
+      tdName.appendChild(buildTrackNameInput(vid, track));
+      tr.appendChild(tdName);
+
+      const tdDef = document.createElement("td");
+      const chkDef = document.createElement("input");
+      chkDef.type = "checkbox";
+      chkDef.checked = Boolean(track.is_default);
+      chkDef.disabled = !track.enabled;
+      chkDef.addEventListener("change", () =>
+        patchTrack(vid, track.track_key, { is_default: chkDef.checked })
+      );
+      tdDef.appendChild(chkDef);
+      tr.appendChild(tdDef);
+
+      const tdForced = document.createElement("td");
       const chkForced = document.createElement("input");
       chkForced.type = "checkbox";
       chkForced.checked = Boolean(track.is_forced);
@@ -493,44 +867,19 @@ function renderInspector() {
         patchTrack(vid, track.track_key, { is_forced: chkForced.checked })
       );
       tdForced.appendChild(chkForced);
+      tr.appendChild(tdForced);
+
+      const tdStatus = document.createElement("td");
+      if (track.disabled_reason) {
+        const sp = document.createElement("span");
+        sp.className = "badge danger";
+        sp.textContent = track.disabled_reason;
+        tdStatus.appendChild(sp);
+      }
+      tr.appendChild(tdStatus);
+
+      sTbody.appendChild(tr);
     }
-    tr.appendChild(tdForced);
-
-    // 顺序
-    const tdOrder = document.createElement("td");
-    const orderBox = document.createElement("div");
-    orderBox.className = "order-btns";
-
-    const btnUp = document.createElement("button");
-    btnUp.type = "button";
-    btnUp.className = "btn small";
-    btnUp.textContent = "↑";
-    btnUp.disabled = idx === 0;
-    btnUp.addEventListener("click", () => moveTrack(vid, tracks, idx, -1));
-    orderBox.appendChild(btnUp);
-
-    const btnDown = document.createElement("button");
-    btnDown.type = "button";
-    btnDown.className = "btn small";
-    btnDown.textContent = "↓";
-    btnDown.disabled = idx === tracks.length - 1;
-    btnDown.addEventListener("click", () => moveTrack(vid, tracks, idx, 1));
-    orderBox.appendChild(btnDown);
-
-    tdOrder.appendChild(orderBox);
-    tr.appendChild(tdOrder);
-
-    // 状态
-    const tdReason = document.createElement("td");
-    if (track.disabled_reason) {
-      const sp = document.createElement("span");
-      sp.className = "badge danger";
-      sp.textContent = track.disabled_reason;
-      tdReason.appendChild(sp);
-    }
-    tr.appendChild(tdReason);
-
-    tbody.appendChild(tr);
   }
 
   const fontsBar = $("fonts-bar");
@@ -573,13 +922,17 @@ async function patchTrack(videoId, trackKey, fields) {
   }
 }
 
-async function moveTrack(videoId, tracks, idx, delta) {
-  const targetIdx = idx + delta;
-  if (targetIdx < 0 || targetIdx >= tracks.length) return;
-  const order = tracks.map((t) => t.track_key);
-  const tmp = order[idx];
-  order[idx] = order[targetIdx];
-  order[targetIdx] = tmp;
+async function moveTrackWithinType(videoId, allTracks, typeTracks, idxInType, delta) {
+  const targetInType = idxInType + delta;
+  if (targetInType < 0 || targetInType >= typeTracks.length) return;
+  const keyA = typeTracks[idxInType].track_key;
+  const keyB = typeTracks[targetInType].track_key;
+  const order = allTracks.map((t) => t.track_key);
+  const posA = order.indexOf(keyA);
+  const posB = order.indexOf(keyB);
+  if (posA < 0 || posB < 0) return;
+  order[posA] = keyB;
+  order[posB] = keyA;
   try {
     const res = await api("/api/episode/override", "POST", {
       video_id: videoId,
@@ -592,9 +945,9 @@ async function moveTrack(videoId, tracks, idx, delta) {
 }
 
 function formatJobStatus(job) {
-  if (job.status === "waiting") return "等待";
-  if (job.status === "running") return `混流中 ${job.progress}%`;
-  if (job.status === "done") return job.error_message === "已跳过" ? "已跳过" : "完成";
+  if (job.status === "waiting") return "等待中";
+  if (job.status === "running") return "进行中";
+  if (job.status === "done") return job.error_message === "已跳过" ? "已跳过" : "已完成";
   if (job.status === "failed") return "失败";
   if (job.status === "cancelled") return "已取消";
   return job.status;
@@ -621,6 +974,12 @@ function renderQueue() {
 
     const actions = document.createElement("div");
     actions.className = "queue-actions";
+
+    const pct = job.status === "done" ? 100 : Number(job.progress || 0);
+    const pctEl = document.createElement("span");
+    pctEl.className = "queue-pct";
+    pctEl.textContent = `${pct}%`;
+    actions.appendChild(pctEl);
 
     const badge = document.createElement("span");
     badge.className = "badge";
@@ -693,7 +1052,7 @@ function renderQueue() {
     fill.className = "progress-fill";
     if (job.status === "done") fill.classList.add("done");
     if (job.status === "failed") fill.classList.add("failed");
-    fill.style.width = `${job.status === "done" ? 100 : job.progress}%`;
+    fill.style.width = `${pct}%`;
     bar.appendChild(fill);
     card.appendChild(bar);
 
@@ -708,81 +1067,30 @@ function renderQueue() {
   }
 }
 
-function renderPresets() {
-  const presets = state.data?.presets || [];
-  const priorities = state.data?.priority_keys || [];
-  const prioSel = $("preset-priority");
-  prioSel.innerHTML = "";
-  for (const key of priorities) {
-    const opt = document.createElement("option");
-    opt.value = key;
-    opt.textContent = key;
-    prioSel.appendChild(opt);
-  }
-
-  if (!presets.some((p) => p.id === state.editingPresetId)) {
-    state.editingPresetId = state.data?.active_preset_id || presets[0]?.id || null;
-  }
-
-  const list = $("preset-list");
-  list.innerHTML = "";
-  for (const p of presets) {
-    const item = document.createElement("div");
-    item.className = "preset-item";
-    if (p.id === state.editingPresetId) {
-      item.classList.add("active");
-    }
-    item.addEventListener("click", () => {
-      state.editingPresetId = p.id;
-      renderPresets();
-    });
-
-    const name = document.createElement("span");
-    name.textContent = p.name;
-    item.appendChild(name);
-
-    if (p.id === state.data?.active_preset_id) {
-      const b = document.createElement("span");
-      b.className = "badge ok";
-      b.textContent = "已应用";
-      item.appendChild(b);
-    }
-    list.appendChild(item);
-  }
-
-  const current = presets.find((p) => p.id === state.editingPresetId);
-  if (current) {
-    $("preset-name").value = current.name || "";
-    $("preset-priority").value = current.default_priority_key || "双语优先";
-    $("preset-duplicate").value = current.duplicate_policy || "rename";
-    $("preset-template").value = current.filename_template || "{name}";
-    $("preset-output-dir").value = current.output_dir || "";
-    $("preset-keep-audio").checked = Boolean(current.keep_original_audio);
-    $("preset-keep-subs").checked = Boolean(current.keep_original_subs);
-    $("preset-attach-fonts").checked = Boolean(current.attach_fonts);
-    $("preset-drop-compat").checked = Boolean(current.drop_compat_audio ?? true);
-  } else {
-    $("preset-name").value = "";
-    $("preset-priority").value = priorities[0] || "双语优先";
-    $("preset-duplicate").value = "rename";
-    $("preset-template").value = "{name}";
-    $("preset-output-dir").value = "";
-    $("preset-keep-audio").checked = true;
-    $("preset-keep-subs").checked = false;
-    $("preset-attach-fonts").checked = true;
-    $("preset-drop-compat").checked = true;
-  }
-}
-
 function renderSettings() {
   const s = state.data?.settings || {};
   const tools = state.data?.tools || {};
   const auth = state.data?.auth || {};
-  $("set-mkvmerge-path").value = s.mkvmerge_path || tools.mkvmerge_path || "";
+  const fixedDirs = Boolean(state.data?.fixed_dirs);
+
+  const inInput = $("set-input-dir");
+  const outInput = $("set-output-dir");
+  inInput.value = s.input_dir || "";
+  outInput.value = s.output_dir || "";
+  inInput.readOnly = fixedDirs;
+  outInput.readOnly = fixedDirs;
+  $("btn-set-input-browse").classList.toggle("hidden", fixedDirs);
+  $("btn-set-browse").classList.toggle("hidden", fixedDirs);
+
+  populatePrioritySelect($("set-priority"), s.default_priority_key || "双语优先");
   $("set-concurrency").value = String(s.concurrency || 1);
   $("set-duplicate").value = s.duplicate_policy || "rename";
-  $("set-input-dir").value = s.input_dir || "";
-  $("set-output-dir").value = s.output_dir || "";
+  $("set-keep-audio").checked = Boolean(s.keep_original_audio ?? true);
+  $("set-keep-subs").checked = Boolean(s.keep_original_subs ?? false);
+  $("set-attach-fonts").checked = Boolean(s.attach_fonts ?? true);
+  $("set-drop-compat").checked = Boolean(s.drop_compat_audio ?? true);
+
+  $("set-mkvmerge-path").value = s.mkvmerge_path || tools.mkvmerge_path || "";
   $("set-password").value = "";
   $("btn-clear-password").disabled = !auth.auth_required;
 
@@ -817,25 +1125,16 @@ function renderSettings() {
 
 function applyState(nextData) {
   state.data = nextData;
-  const inpPath = $("input-import-path");
-  if (
-    !state.importPathSeeded &&
-    inpPath &&
-    !inpPath.value.trim() &&
-    nextData?.settings?.input_dir
-  ) {
-    inpPath.value = nextData.settings.input_dir;
-    state.importPathSeeded = true;
-  }
   ensureSelections();
   renderTopbar();
   renderAuthModal(nextData?.auth);
-  renderPresetSelect();
+  renderToolbarControls();
+  renderContextStrip();
   renderPending();
+  renderMediaSources();
   renderGroups();
   renderInspector();
   renderQueue();
-  renderPresets();
   renderSettings();
   manageQueuePolling();
 }
@@ -868,6 +1167,7 @@ async function openPreviewModal(videoId) {
     container.innerHTML = "";
 
     const outRow = document.createElement("div");
+    outRow.className = "queue-path";
     outRow.textContent = pv.output_path;
     if (pv.duplicate_conflict) {
       const b = document.createElement("span");
@@ -1016,7 +1316,10 @@ function renderFsEntries(entries) {
 
 async function loadFsList(pathStr = "") {
   const includeFiles = fsState.mode === "files" ? "1" : "0";
-  const query = new URLSearchParams({ include_files: includeFiles });
+  const query = new URLSearchParams({
+    include_files: includeFiles,
+    mode: fsState.browseKind || "media",
+  });
   if (pathStr) {
     query.set("path", pathStr);
   }
@@ -1030,11 +1333,16 @@ async function loadFsList(pathStr = "") {
   renderFsEntries(data.entries || []);
 }
 
-async function openFsModal({ mode = "folder", targetInputId = null } = {}) {
+async function openFsModal({
+  mode = "folder",
+  browseKind = "media",
+  targetInputId = null,
+} = {}) {
   fsState.mode = mode;
+  fsState.browseKind = browseKind;
   fsState.targetInputId = targetInputId;
   fsState.selectedPaths = new Set();
-  $("fs-modal-title").textContent = FS_TITLES[mode] || "选择文件夹";
+  $("fs-modal-title").textContent = FS_TITLES[mode] || "选择目录";
   const initialPath = targetInputId ? $(targetInputId).value.trim() : "";
   try {
     await loadFsList(initialPath);
@@ -1107,14 +1415,10 @@ function bindEvents() {
 
   $("tool-status-pill").addEventListener("click", () => switchTab("settings"));
 
-  $("btn-pick-files").addEventListener("click", async () => {
+  $("btn-refresh-media").addEventListener("click", async () => {
     try {
-      const res = await api("/api/dialog/files", "POST", {});
-      if (res.data.supported && res.data.state) {
-        applyState(res.data.state);
-      } else if (!res.data.supported) {
-        await openFsModal({ mode: "files" });
-      }
+      const res = await api("/api/media/scan", "POST", {});
+      applyState(res.data);
     } catch (err) {
       showToast(err.message);
     }
@@ -1122,42 +1426,38 @@ function bindEvents() {
 
   $("btn-pick-folder").addEventListener("click", async () => {
     try {
-      const res = await api("/api/dialog/folder", "POST", {});
+      const res = await api("/api/dialog/folder", "POST", { replace: true });
       if (res.data.supported && res.data.state) {
         applyState(res.data.state);
       } else if (!res.data.supported) {
-        await openFsModal({ mode: "folder" });
+        await openFsModal({ mode: "folder", browseKind: "media" });
       }
     } catch (err) {
       showToast(err.message);
     }
   });
 
-  $("btn-import-path").addEventListener("click", async () => {
-    const raw = $("input-import-path").value.trim();
-    if (!raw) return;
+  $("btn-pick-files").addEventListener("click", async () => {
+    const hasOpenProject = Boolean(state.data?.imported_paths?.length);
     try {
-      const paths = raw
-        .split(/[;\n]/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const res = await api("/api/import", "POST", { paths });
-      $("input-import-path").value = "";
-      applyState(res.data);
+      const res = await api("/api/dialog/files", "POST", {
+        replace: !hasOpenProject,
+      });
+      if (res.data.supported && res.data.state) {
+        applyState(res.data.state);
+      } else if (!res.data.supported) {
+        await openFsModal({ mode: "files", browseKind: "media" });
+      }
     } catch (err) {
       showToast(err.message);
     }
   });
 
-  $("input-import-path").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      $("btn-import-path").click();
-    }
-  });
-
-  $("btn-rematch").addEventListener("click", async () => {
+  $("select-priority").addEventListener("change", async (e) => {
     try {
-      const res = await api("/api/rematch", "POST", {});
+      const res = await api("/api/settings", "POST", {
+        default_priority_key: e.target.value,
+      });
       applyState(res.data);
     } catch (err) {
       showToast(err.message);
@@ -1167,17 +1467,6 @@ function bindEvents() {
   $("btn-clear").addEventListener("click", async () => {
     try {
       const res = await api("/api/clear", "POST", {});
-      applyState(res.data);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  $("select-preset").addEventListener("change", async (e) => {
-    try {
-      const res = await api("/api/presets/select", "POST", {
-        preset_id: e.target.value,
-      });
       applyState(res.data);
     } catch (err) {
       showToast(err.message);
@@ -1224,6 +1513,17 @@ function bindEvents() {
       }
     });
   }
+
+  $("chk-drop-compat").addEventListener("change", async (e) => {
+    try {
+      const res = await api("/api/settings", "POST", {
+        drop_compat_audio: e.target.checked,
+      });
+      applyState(res.data);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
 
   $("btn-ep-bdinfo").addEventListener("click", () => {
     if (!state.selectedVideoId) return;
@@ -1308,75 +1608,6 @@ function bindEvents() {
     }
   });
 
-  $("btn-new-preset").addEventListener("click", () => {
-    state.editingPresetId = "__new__";
-    renderPresets();
-  });
-
-  $("btn-save-preset").addEventListener("click", async () => {
-    try {
-      const payload = {
-        id: state.editingPresetId && state.editingPresetId !== "__new__" ? state.editingPresetId : "",
-        name: $("preset-name").value.trim(),
-        default_priority_key: $("preset-priority").value,
-        duplicate_policy: $("preset-duplicate").value,
-        filename_template: $("preset-template").value.trim() || "{name}",
-        output_dir: $("preset-output-dir").value.trim(),
-        keep_original_audio: $("preset-keep-audio").checked,
-        keep_original_subs: $("preset-keep-subs").checked,
-        attach_fonts: $("preset-attach-fonts").checked,
-        drop_compat_audio: $("preset-drop-compat").checked,
-      };
-      const res = await api("/api/presets", "POST", payload);
-      const saved = (res.data.presets || []).find((p) => p.name === payload.name);
-      if (saved) state.editingPresetId = saved.id;
-      applyState(res.data);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  $("btn-apply-preset").addEventListener("click", async () => {
-    if (!state.editingPresetId || state.editingPresetId === "__new__") return;
-    try {
-      const res = await api("/api/presets/select", "POST", {
-        preset_id: state.editingPresetId,
-      });
-      applyState(res.data);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  $("btn-delete-preset").addEventListener("click", async () => {
-    if (!state.editingPresetId || state.editingPresetId === "__new__") return;
-    try {
-      const res = await api(
-        `/api/presets/${encodeURIComponent(state.editingPresetId)}`,
-        "DELETE"
-      );
-      applyState(res.data);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  $("btn-preset-browse").addEventListener("click", async () => {
-    try {
-      const res = await api("/api/dialog/output_dir", "POST", {});
-      if (res.data.supported && res.data.path) {
-        $("preset-output-dir").value = res.data.path;
-      } else if (!res.data.supported) {
-        await openFsModal({
-          mode: "output_dir",
-          targetInputId: "preset-output-dir",
-        });
-      }
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
   $("btn-set-input-browse").addEventListener("click", async () => {
     try {
       const res = await api("/api/dialog/output_dir", "POST", {});
@@ -1385,6 +1616,7 @@ function bindEvents() {
       } else if (!res.data.supported) {
         await openFsModal({
           mode: "output_dir",
+          browseKind: "media",
           targetInputId: "set-input-dir",
         });
       }
@@ -1401,6 +1633,7 @@ function bindEvents() {
       } else if (!res.data.supported) {
         await openFsModal({
           mode: "output_dir",
+          browseKind: "output",
           targetInputId: "set-output-dir",
         });
       }
@@ -1431,8 +1664,10 @@ function bindEvents() {
     try {
       if (fsState.mode === "files") {
         if (!fsState.selectedPaths.size) return;
+        const hasOpenProject = Boolean(state.data?.imported_paths?.length);
         const res = await api("/api/import", "POST", {
           paths: Array.from(fsState.selectedPaths),
+          replace: !hasOpenProject,
         });
         closeFsModal();
         applyState(res.data);
@@ -1440,6 +1675,7 @@ function bindEvents() {
         if (!fsState.currentPath) return;
         const res = await api("/api/import", "POST", {
           paths: [fsState.currentPath],
+          replace: true,
         });
         closeFsModal();
         applyState(res.data);
@@ -1616,8 +1852,13 @@ function bindEvents() {
     try {
       const payload = {
         mkvmerge_path: $("set-mkvmerge-path").value.trim(),
+        default_priority_key: $("set-priority").value,
         concurrency: Number($("set-concurrency").value || 1),
         duplicate_policy: $("set-duplicate").value,
+        keep_original_audio: $("set-keep-audio").checked,
+        keep_original_subs: $("set-keep-subs").checked,
+        attach_fonts: $("set-attach-fonts").checked,
+        drop_compat_audio: $("set-drop-compat").checked,
         input_dir: $("set-input-dir").value.trim(),
         output_dir: $("set-output-dir").value.trim(),
       };
@@ -1632,31 +1873,37 @@ function bindEvents() {
       const res = await api("/api/settings", "POST", payload);
       $("set-makemkv-key").value = "";
       applyState(res.data);
+      showToast("已保存", "ok");
     } catch (err) {
       showToast(err.message);
     }
   });
 
-  const dropzone = $("dropzone");
+  const workbench = $("tab-workbench");
   document.addEventListener("dragover", (e) => {
     e.preventDefault();
-    dropzone.classList.add("drag-active");
+    workbench.classList.add("drag-active");
   });
   document.addEventListener("dragleave", (e) => {
     if (e.relatedTarget === null) {
-      dropzone.classList.remove("drag-active");
+      workbench.classList.remove("drag-active");
     }
   });
   document.addEventListener("drop", async (e) => {
     e.preventDefault();
-    dropzone.classList.remove("drag-active");
+    workbench.classList.remove("drag-active");
     const files = Array.from(e.dataTransfer?.files || []);
     const paths = files
       .map((f) => f.pywebviewFullPath || f.path || "")
       .filter(Boolean);
     if (paths.length) {
+      const allSubs = paths.every((p) => {
+        const idx = p.lastIndexOf(".");
+        return idx >= 0 && SUB_EXTS.has(p.slice(idx).toLowerCase());
+      });
+      const replace = !(allSubs && state.data?.videos?.length > 0);
       try {
-        const res = await api("/api/import", "POST", { paths });
+        const res = await api("/api/import", "POST", { paths, replace });
         applyState(res.data);
       } catch (err) {
         showToast(err.message);

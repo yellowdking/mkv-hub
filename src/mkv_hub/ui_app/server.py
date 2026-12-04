@@ -13,14 +13,14 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, urlparse
 
 from mkv_hub.contracts import SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS
-from mkv_hub.ui_app.auth import AuthManager, SESSION_COOKIE_NAME
+from mkv_hub.ui_app.auth import SESSION_COOKIE_NAME, AuthManager
 from mkv_hub.ui_app.state import AppService, is_desktop_open_supported
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-_MEDIA_EXTENSIONS: frozenset[str] = VIDEO_EXTENSIONS | SUBTITLE_EXTENSIONS
+_MEDIA_EXTENSIONS: frozenset[str] = VIDEO_EXTENSIONS | SUBTITLE_EXTENSIONS | {".iso"}
 _POSIX_ROOT_SKIP: frozenset[str] = frozenset(
     {
         "proc",
@@ -70,16 +70,25 @@ def _open_directory(path_str: str) -> None:
         subprocess.Popen(["xdg-open", str(target)])
 
 
-def _default_browse_dir(preferred_dir: str | None = None) -> Path:
+def _default_browse_dir(
+    preferred_dir: str | None = None, *, mode: str = "media"
+) -> Path:
     candidates: list[Path] = []
     if preferred_dir and preferred_dir.strip():
         candidates.append(Path(preferred_dir.strip()))
-    for env_key in ("MKV_HUB_INPUT_DIR", "MKV_HUB_MEDIA_DIR"):
-        val = os.environ.get(env_key, "").strip()
-        if val:
-            candidates.append(Path(val))
-    if os.name != "nt":
-        candidates.extend([Path("/output"), Path("/media"), Path("/data")])
+    if mode in ("output", "output_dir"):
+        out_env = os.environ.get("MKV_HUB_OUTPUT_DIR", "").strip()
+        if out_env:
+            candidates.append(Path(out_env))
+        if os.name != "nt":
+            candidates.extend([Path("/output"), Path("/media"), Path("/data")])
+    else:
+        for env_key in ("MKV_HUB_MEDIA_DIR", "MKV_HUB_INPUT_DIR"):
+            val = os.environ.get(env_key, "").strip()
+            if val:
+                candidates.append(Path(val))
+        if os.name != "nt":
+            candidates.extend([Path("/media"), Path("/data"), Path("/output")])
     candidates.append(Path.home())
     for cand in candidates:
         try:
@@ -90,7 +99,9 @@ def _default_browse_dir(preferred_dir: str | None = None) -> Path:
     return Path.cwd().resolve()
 
 
-def _browse_roots(preferred_dir: str | None = None) -> list[dict[str, str]]:
+def _browse_roots(
+    preferred_dir: str | None = None, *, mode: str = "media"
+) -> list[dict[str, str]]:
     roots: list[dict[str, str]] = []
     seen: set[str] = set()
 
@@ -109,15 +120,26 @@ def _browse_roots(preferred_dir: str | None = None) -> list[dict[str, str]]:
     if preferred_dir and preferred_dir.strip():
         p = Path(preferred_dir.strip())
         add_root(p.name or str(p), p)
-    for env_key in ("MKV_HUB_INPUT_DIR", "MKV_HUB_MEDIA_DIR"):
-        val = os.environ.get(env_key, "").strip()
-        if val:
-            p = Path(val)
+    if mode in ("output", "output_dir"):
+        out_env = os.environ.get("MKV_HUB_OUTPUT_DIR", "").strip()
+        if out_env:
+            p = Path(out_env)
             add_root(p.name or str(p), p)
+    else:
+        for env_key in ("MKV_HUB_MEDIA_DIR", "MKV_HUB_INPUT_DIR"):
+            val = os.environ.get(env_key, "").strip()
+            if val:
+                p = Path(val)
+                add_root(p.name or str(p), p)
     if os.name != "nt":
-        add_root("output", Path("/output"))
-        add_root("media", Path("/media"))
-        add_root("data", Path("/data"))
+        if mode in ("output", "output_dir"):
+            add_root("output", Path("/output"))
+            add_root("media", Path("/media"))
+            add_root("data", Path("/data"))
+        else:
+            add_root("media", Path("/media"))
+            add_root("data", Path("/data"))
+            add_root("output", Path("/output"))
         home = Path.home()
         add_root(home.name or "home", home)
         add_root("/", Path("/"))
@@ -144,6 +166,7 @@ def list_filesystem(
     *,
     include_files: bool = False,
     preferred_dir: str | None = None,
+    mode: str = "media",
 ) -> dict[str, Any]:
     """List server directories and optional media/subtitle files for web file browsing."""
     if path_str and path_str.strip():
@@ -152,9 +175,10 @@ def list_filesystem(
             raise FileNotFoundError("目录不存在")
         target = target.resolve()
     else:
-        target = _default_browse_dir(preferred_dir=preferred_dir)
+        target = _default_browse_dir(preferred_dir=preferred_dir, mode=mode)
 
     is_posix_root = os.name != "nt" and str(target) == "/"
+    is_bdmv_dir = target.name.upper() == "BDMV"
     dirs: list[dict[str, Any]] = []
     files: list[dict[str, Any]] = []
 
@@ -167,9 +191,12 @@ def list_filesystem(
                 continue
             try:
                 if entry.is_dir():
+                    if is_bdmv_dir and name.upper() == "BACKUP":
+                        continue
                     dirs.append({"name": name, "path": entry.path, "is_dir": True})
                 elif include_files and entry.is_file():
-                    if Path(name).suffix.lower() in _MEDIA_EXTENSIONS:
+                    ext = Path(name).suffix.lower()
+                    if ext in _MEDIA_EXTENSIONS and ext != ".mpls":
                         files.append(
                             {"name": name, "path": entry.path, "is_dir": False}
                         )
@@ -183,7 +210,7 @@ def list_filesystem(
     return {
         "current_path": str(target),
         "parent_path": parent_path,
-        "roots": _browse_roots(preferred_dir=preferred_dir),
+        "roots": _browse_roots(preferred_dir=preferred_dir, mode=mode),
         "entries": dirs + files,
     }
 
@@ -324,17 +351,17 @@ class MkvHubRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(
                     HTTPStatus.OK, self._service.get_state(authenticated=True)
                 )
-            elif path == "/api/queue":
-                self._send_json(HTTPStatus.OK, {"queue": self._service.get_queue()})
-            elif path == "/api/presets":
-                state = self._service.get_state(authenticated=True)
+            elif path == "/api/media/sources":
+                sources = self._service.list_media_sources()
                 self._send_json(
                     HTTPStatus.OK,
                     {
-                        "presets": state["presets"],
-                        "active_preset_id": state["active_preset_id"],
+                        "media_sources": sources,
+                        "input_dir": self._service.get_input_dir(),
                     },
                 )
+            elif path == "/api/queue":
+                self._send_json(HTTPStatus.OK, {"queue": self._service.get_queue()})
             elif path == "/api/settings":
                 state = self._service.get_state(authenticated=True)
                 self._send_json(
@@ -354,12 +381,19 @@ class MkvHubRequestHandler(BaseHTTPRequestHandler):
                 req_path = (qs.get("path") or [""])[0]
                 include_files_raw = (qs.get("include_files") or ["0"])[0].strip().lower()
                 include_files = include_files_raw in ("1", "true", "yes")
+                mode = (qs.get("mode") or ["media"])[0].strip().lower() or "media"
+                preferred_dir = (
+                    self._service.get_output_dir()
+                    if mode in ("output", "output_dir")
+                    else self._service.get_input_dir()
+                )
                 self._send_json(
                     HTTPStatus.OK,
                     list_filesystem(
                         req_path or None,
                         include_files=include_files,
-                        preferred_dir=self._service.get_input_dir(),
+                        preferred_dir=preferred_dir,
+                        mode=mode,
                     ),
                 )
             else:
@@ -447,11 +481,18 @@ class MkvHubRequestHandler(BaseHTTPRequestHandler):
             if not self._require_auth():
                 return
 
-            if path == "/api/import":
+            if path == "/api/media/scan":
+                state = self._service.scan_media_sources()
+                _mark_authenticated_payload(state)
+                self._send_json(HTTPStatus.OK, state)
+            elif path == "/api/import":
                 raw_paths = body.get("paths", [])
                 if not isinstance(raw_paths, list):
                     raise ValueError("路径列表无效")
-                state = self._service.import_paths([str(p) for p in raw_paths])
+                replace = bool(body.get("replace", True))
+                state = self._service.import_paths(
+                    [str(p) for p in raw_paths], replace=replace
+                )
                 _mark_authenticated_payload(state)
                 self._send_json(HTTPStatus.OK, state)
             elif path == "/api/rematch":
@@ -468,10 +509,12 @@ class MkvHubRequestHandler(BaseHTTPRequestHandler):
                     return
                 picked = self._dialogs.pick_files()
                 if picked:
-                    state = self._service.import_paths(picked)
+                    replace = bool(body.get("replace", False))
+                    state = self._service.import_paths(picked, replace=replace)
                     _mark_authenticated_payload(state)
                     self._send_json(
-                        HTTPStatus.OK, {"supported": True, "paths": picked, "state": state}
+                        HTTPStatus.OK,
+                        {"supported": True, "paths": picked, "state": state},
                     )
                 else:
                     self._send_json(HTTPStatus.OK, {"supported": True, "paths": []})
@@ -481,10 +524,12 @@ class MkvHubRequestHandler(BaseHTTPRequestHandler):
                     return
                 picked = self._dialogs.pick_folder()
                 if picked:
-                    state = self._service.import_paths(picked)
+                    replace = bool(body.get("replace", True))
+                    state = self._service.import_paths(picked, replace=replace)
                     _mark_authenticated_payload(state)
                     self._send_json(
-                        HTTPStatus.OK, {"supported": True, "paths": picked, "state": state}
+                        HTTPStatus.OK,
+                        {"supported": True, "paths": picked, "state": state},
                     )
                 else:
                     self._send_json(HTTPStatus.OK, {"supported": True, "paths": []})
@@ -572,17 +617,6 @@ class MkvHubRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("缺少目录路径")
                 _open_directory(dir_path)
                 self._send_json(HTTPStatus.OK, {"ok": True})
-            elif path == "/api/presets":
-                state = self._service.save_preset(body)
-                _mark_authenticated_payload(state)
-                self._send_json(HTTPStatus.OK, state)
-            elif path == "/api/presets/select":
-                pid = str(body.get("preset_id", ""))
-                if not pid:
-                    raise ValueError("缺少预设标识")
-                state = self._service.select_preset(pid)
-                _mark_authenticated_payload(state)
-                self._send_json(HTTPStatus.OK, state)
             elif path == "/api/settings":
                 had_clear = bool(body.get("clear_password"))
                 had_new_pw = (
@@ -634,20 +668,7 @@ class MkvHubRequestHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
-        path = parsed.path
-        if path.startswith("/api/"):
-            if not self._require_auth():
-                return
-        if path.startswith("/api/presets/"):
-            preset_id = unquote(path[len("/api/presets/") :]).strip()
-            try:
-                state = self._service.delete_preset(preset_id)
-                _mark_authenticated_payload(state)
-                self._send_json(HTTPStatus.OK, state)
-            except KeyError as exc:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc.args[0])})
-            except ValueError as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        if parsed.path.startswith("/api/") and not self._require_auth():
             return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "接口不存在"})
 
