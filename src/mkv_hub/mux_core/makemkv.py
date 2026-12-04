@@ -39,6 +39,7 @@ _KEY_LINE_RE = re.compile(r"^\s*app_Key\s*=")
 _CODE_BETA_KEY_RE = re.compile(r"<code>\s*(T-[A-Za-z0-9@._\-]{20,120})\s*</code>")
 _PLAIN_BETA_KEY_RE = re.compile(r"(?<![A-Za-z0-9])(T-[A-Za-z0-9@._\-]{20,120})(?![A-Za-z0-9])")
 _DIRECT_MAKEMKV_KEY_RE = re.compile(r"^[A-Za-z]-[A-Za-z0-9@._\-]{16,128}$")
+_BUILTIN_KEY_FINGERPRINT = "b61e3be9bdff5ebb534eed622657c7bf95a4bc023bafc4535c58e0f225f6f4cd"
 
 
 def _write_text_atomic(target: Path, content: str) -> None:
@@ -119,7 +120,7 @@ def refresh_makemkv_beta_key(
     req = urllib.request.Request(
         MAKEMKV_BETA_KEY_URL,
         headers={
-            "User-Agent": "Mozilla/5.0 (compatible; mkv-hub/0.3.1)",
+            "User-Agent": "Mozilla/5.0 (compatible; mkv-hub/0.3.2)",
         },
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -207,22 +208,42 @@ def unlock_builtin_makemkv_key(passcode: str) -> str | None:
     return unlock_passcode_secret(cleaned, BUILTIN_ENCRYPTED_MAKEMKV_KEY)
 
 
+def is_builtin_makemkv_key(key: str) -> bool:
+    """Return True if key matches the built-in MakeMKV key SHA-256 fingerprint."""
+    cleaned = key.strip()
+    if not cleaned:
+        return False
+    digest = hashlib.sha256(b"mkv-hub-builtin-v1:" + cleaned.encode("utf-8")).hexdigest()
+    return hmac.compare_digest(digest, _BUILTIN_KEY_FINGERPRINT)
+
+
 def is_direct_makemkv_key(value: str) -> bool:
     """Return True if value matches the MakeMKV registration key format."""
     return bool(_DIRECT_MAKEMKV_KEY_RE.match(value.strip()))
 
 
-def classify_makemkv_key(key: str) -> str:
-    """Classify a MakeMKV key as 'permanent', 'beta', 'custom', or '' when empty."""
+def validate_direct_makemkv_key(raw_value: str) -> tuple[str, str]:
+    """Validate a direct MakeMKV registration key and return (cleaned_key, source)."""
+    cleaned = raw_value.strip()
+    if not cleaned:
+        raise ValueError("请输入注册码")
+    if not is_direct_makemkv_key(cleaned):
+        raise ValueError("注册码无效")
+    return (cleaned, "beta" if cleaned.lower().startswith("t-") else "registered")
+
+
+def classify_makemkv_key(key: str, *, source: str = "") -> str:
+    """Classify a MakeMKV key as 'builtin', 'beta', 'registered', or '' when empty."""
     cleaned = key.strip()
     if not cleaned:
         return ""
-    lowered = cleaned.lower()
-    if lowered.startswith("m-"):
-        return "permanent"
-    if lowered.startswith("t-"):
+    if source in ("builtin", "beta", "registered"):
+        return source
+    if is_builtin_makemkv_key(cleaned):
+        return "builtin"
+    if cleaned.lower().startswith("t-"):
         return "beta"
-    return "custom"
+    return "registered"
 
 
 def mask_makemkv_key(key: str) -> str:
@@ -256,8 +277,7 @@ def resolve_makemkv_key_input(raw_value: str) -> tuple[str, str]:
     if not cleaned:
         raise ValueError("请输入密钥或口令")
     if (unlocked := unlock_builtin_makemkv_key(cleaned)):
-        return (unlocked, classify_makemkv_key(unlocked))
-    elif is_direct_makemkv_key(cleaned):
-        return (cleaned, classify_makemkv_key(cleaned))
-    else:
-        raise ValueError("口令或密钥无效")
+        return (unlocked, "builtin")
+    if is_direct_makemkv_key(cleaned):
+        return (cleaned, "beta" if cleaned.lower().startswith("t-") else "registered")
+    raise ValueError("口令或密钥无效")

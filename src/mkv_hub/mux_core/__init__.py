@@ -19,6 +19,7 @@ from mkv_hub.mux_core.makemkv import (
     encrypt_passcode_secret,
     ensure_makemkv_defaults,
     extract_makemkv_beta_key,
+    is_builtin_makemkv_key,
     is_direct_makemkv_key,
     mask_makemkv_key,
     read_makemkv_key,
@@ -27,6 +28,7 @@ from mkv_hub.mux_core.makemkv import (
     set_makemkv_key,
     unlock_builtin_makemkv_key,
     unlock_passcode_secret,
+    validate_direct_makemkv_key,
 )
 from mkv_hub.mux_core.queue import MuxQueueManager
 
@@ -48,6 +50,7 @@ __all__ = [
     "encrypt_passcode_secret",
     "ensure_makemkv_defaults",
     "extract_makemkv_beta_key",
+    "is_builtin_makemkv_key",
     "is_direct_makemkv_key",
     "map_language_label",
     "mask_makemkv_key",
@@ -60,4 +63,5 @@ __all__ = [
     "set_makemkv_key",
     "unlock_builtin_makemkv_key",
     "unlock_passcode_secret",
+    "validate_direct_makemkv_key",
 ]

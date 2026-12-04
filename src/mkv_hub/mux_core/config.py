@@ -13,6 +13,7 @@ from uuid import uuid4
 from mkv_hub.contracts import DEFAULT_PRIORITY_KEY, AppSettings, DuplicatePolicy, MuxPreset
 
 _VALID_DUPLICATE_POLICIES: frozenset[str] = frozenset({"rename", "skip", "overwrite"})
+_VALID_MAKEMKV_SOURCES: frozenset[str] = frozenset({"", "builtin", "beta", "registered"})
 
 DEFAULT_PRESETS: tuple[MuxPreset, ...] = (
     MuxPreset(
@@ -103,6 +104,12 @@ def _normalize_duplicate_policy(value: Any) -> DuplicatePolicy:
     return "rename"
 
 
+def _normalize_makemkv_source(value: Any) -> str:
+    if isinstance(value, str) and value in _VALID_MAKEMKV_SOURCES:
+        return value
+    return ""
+
+
 def _clone_preset(preset: MuxPreset) -> MuxPreset:
     return MuxPreset(
         id=preset.id,
@@ -130,6 +137,7 @@ def _clone_settings(settings: AppSettings) -> AppSettings:
         password_hash=str(settings.password_hash or ""),
         auth_setup_done=bool(settings.auth_setup_done),
         makemkv_key=str(settings.makemkv_key or ""),
+        makemkv_key_source=_normalize_makemkv_source(settings.makemkv_key_source),
     )
 
 
@@ -185,6 +193,9 @@ class ConfigStore:
                     password_hash=str(raw_settings.get("password_hash", "") or ""),
                     auth_setup_done=bool(raw_settings.get("auth_setup_done", False)),
                     makemkv_key=str(raw_settings.get("makemkv_key", "") or ""),
+                    makemkv_key_source=_normalize_makemkv_source(
+                        raw_settings.get("makemkv_key_source", "")
+                    ),
                 )
             else:
                 self._settings = AppSettings(input_dir=default_input_dir())

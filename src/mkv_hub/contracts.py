@@ -423,6 +423,7 @@ class AppSettings:
     password_hash: str = ""
     auth_setup_done: bool = False
     makemkv_key: str = ""
+    makemkv_key_source: str = ""
 
 
 @dataclass(slots=True)
