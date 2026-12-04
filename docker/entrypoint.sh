@@ -33,26 +33,18 @@ fi
 if [ -n "${MAKEMKV_KEY:-}" ] && [ -w /config ]; then
     MAKEMKV_KEY="${MAKEMKV_KEY}" python3 - <<'PY' || true
 import os
-import pathlib
-import re
+import sys
 
-key = os.environ["MAKEMKV_KEY"].strip()
-if key:
-    conf = pathlib.Path("/config/settings.conf")
-    lines = conf.read_text(encoding="utf-8", errors="replace").splitlines() if conf.exists() else []
-    line_val = f'app_Key="{key}"'
-    replaced = False
-    out = []
-    for line in lines:
-        if re.match(r"^\s*app_Key\s*=", line):
-            if not replaced:
-                out.append(line_val)
-                replaced = True
-        else:
-            out.append(line)
-    if not replaced:
-        out.append(line_val)
-    conf.write_text("\n".join(out) + "\n", encoding="utf-8")
+from mkv_hub.mux_core import resolve_makemkv_key_input, set_makemkv_key
+
+raw_key = os.environ.get("MAKEMKV_KEY", "").strip()
+if raw_key:
+    try:
+        resolved_key, key_kind = resolve_makemkv_key_input(raw_key)
+        set_makemkv_key(resolved_key, "/config/settings.conf")
+        print(f"[entrypoint] configured MakeMKV app_Key ({key_kind})", file=sys.stderr)
+    except Exception as exc:
+        print(f"[entrypoint] warning: ignored invalid MAKEMKV_KEY ({type(exc).__name__}: {exc})", file=sys.stderr)
 PY
 fi
 
