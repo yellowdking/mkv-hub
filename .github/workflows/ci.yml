@@ -71,8 +71,8 @@ jobs:
           set +e
           bash -eo pipefail <<'SMOKE' > smoke_output.log 2>&1
           TMP_ROOT="$(mktemp -d)"
-          mkdir -p "${TMP_ROOT}/config" "${TMP_ROOT}/media/Show" "${TMP_ROOT}/output"
-          chmod 777 "${TMP_ROOT}/config" "${TMP_ROOT}/media" "${TMP_ROOT}/media/Show" "${TMP_ROOT}/output"
+          mkdir -p "${TMP_ROOT}/config" "${TMP_ROOT}/media/Out" "${TMP_ROOT}/output/Show"
+          chmod 777 "${TMP_ROOT}/config" "${TMP_ROOT}/media" "${TMP_ROOT}/media/Out" "${TMP_ROOT}/output" "${TMP_ROOT}/output/Show"
 
           cleanup() {
             rc=$?
@@ -95,6 +95,7 @@ jobs:
             mkv-hub:ci
 
           python3 - <<'PY'
+          import http.cookiejar
           import json
           import subprocess
           import textwrap
@@ -103,21 +104,36 @@ jobs:
           import urllib.request
 
           BASE = "http://127.0.0.1:18080"
+          jar = http.cookiejar.CookieJar()
+          cookie_opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+          plain_opener = urllib.request.build_opener()
 
-          def req_json(method: str, path: str, payload: dict | None = None) -> tuple[int, dict]:
+          def req_json(
+              method: str,
+              path: str,
+              payload: dict | None = None,
+              *,
+              opener: urllib.request.OpenerDirector = cookie_opener,
+              allow_error: bool = False,
+          ) -> tuple[int, dict]:
               data = json.dumps(payload).encode("utf-8") if payload is not None else None
               headers = {"Content-Type": "application/json"} if data is not None else {}
               req = urllib.request.Request(f"{BASE}{path}", data=data, headers=headers, method=method)
               try:
-                  with urllib.request.urlopen(req, timeout=5) as resp:
+                  with opener.open(req, timeout=5) as resp:
                       return resp.status, json.loads(resp.read().decode("utf-8"))
               except urllib.error.HTTPError as exc:
                   body = exc.read().decode("utf-8", errors="replace")
+                  if allow_error:
+                      try:
+                          return exc.code, json.loads(body)
+                      except Exception:
+                          return exc.code, {"raw": body}
                   raise RuntimeError(f"{method} {path} -> HTTP {exc.code}: {body}") from exc
 
           for _ in range(30):
               try:
-                  code, health = req_json("GET", "/api/health")
+                  code, health = req_json("GET", "/api/health", opener=plain_opener)
                   if code == 200 and health.get("ok") is True:
                       break
               except Exception:
@@ -125,15 +141,76 @@ jobs:
           else:
               raise RuntimeError("Container /api/health check timed out")
 
+          code, auth_status = req_json("GET", "/api/auth/status", opener=plain_opener)
+          assert code == 200, code
+          assert auth_status.get("setup_pending") is True, auth_status
+          assert auth_status.get("auth_required") is False, auth_status
+
+          code, setup_res = req_json(
+              "POST",
+              "/api/auth/setup",
+              {"password": "secret", "skip": False},
+              opener=cookie_opener,
+          )
+          assert code == 200, setup_res
+
+          code_unauth, _ = req_json(
+              "GET",
+              "/api/state",
+              opener=plain_opener,
+              allow_error=True,
+          )
+          assert code_unauth == 401, f"Expected 401 without cookie, got {code_unauth}"
+
+          code, login_res = req_json(
+              "POST",
+              "/api/auth/login",
+              {"password": "secret"},
+              opener=cookie_opener,
+          )
+          assert code == 200, login_res
+
+          code, _ = req_json(
+              "POST",
+              "/api/settings",
+              {"clear_password": True},
+              opener=cookie_opener,
+          )
+          assert code == 200, code
+
+          code, fs_res = req_json("GET", "/api/fs/list?include_files=1")
+          assert code == 200, code
+          assert fs_res["current_path"] == "/output", fs_res
+
           code, state = req_json("GET", "/api/state")
           assert code == 200, code
           tools = state["tools"]
           assert tools["mkvmerge_available"] is True, tools
           assert tools["status_text"] == "已就绪", tools
+          assert state["active_preset_id"] == "default", state
+          default_presets = [p for p in state["presets"] if p["id"] == "default"]
+          assert default_presets and default_presets[0]["name"] == "双语优先", state["presets"]
+          assert state["settings"]["input_dir"] == "/output", state["settings"]
 
-          code, fs_res = req_json("GET", "/api/fs/list?include_files=1")
-          assert code == 200, code
-          assert fs_res["current_path"] == "/media", fs_res
+          seeded_out = subprocess.check_output(
+              [
+                  "docker",
+                  "exec",
+                  "mkv-hub-ci",
+                  "python",
+                  "-c",
+                  (
+                      "import pathlib; "
+                      "xml = pathlib.Path('/config/nocore.mmcp.xml').read_text(encoding='utf-8'); "
+                      "conf = pathlib.Path('/config/settings.conf').read_text(encoding='utf-8'); "
+                      "assert '+sel:all,-sel:core' in xml, xml; "
+                      "assert 'app_DataDir' in conf and 'app_DefaultSelectionString' in conf and '/output' in conf, conf; "
+                      "print('seeded_ok')"
+                  ),
+              ],
+              text=True,
+          )
+          assert "seeded_ok" in seeded_out, seeded_out
 
           gen_script = textwrap.dedent("""
               import pathlib, struct, subprocess, tempfile
@@ -144,7 +221,7 @@ jobs:
                   frm = struct.pack("<IQ", len(vp8), 0)
                   ivf.write_bytes(hdr + frm + vp8)
                   r = subprocess.run(
-                      ["mkvmerge", "-o", "/media/Show/Demo.01.mkv", str(ivf)],
+                      ["mkvmerge", "-o", "/output/Show/Demo.01.mkv", str(ivf)],
                       capture_output=True,
                       text=True,
                   )
@@ -159,9 +236,9 @@ jobs:
                   "Style: Default,Arial,24,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\\n\\n"
                   "[Events]\\n"
                   "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\\n"
-                  "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,测试简体中文字幕\\n"
+                  "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,测试简体中文字幕\\\\NTest English Subtitle\\n"
               )
-              pathlib.Path("/media/Show/Demo.01.chs.ass").write_bytes(ass.encode("gb18030"))
+              pathlib.Path("/output/Show/Demo.01.chs.eng.ass").write_bytes(ass.encode("gb18030"))
           """)
           subprocess.run(
               ["docker", "exec", "-i", "mkv-hub-ci", "python", "-"],
@@ -170,10 +247,10 @@ jobs:
               check=True,
           )
 
-          code, _ = req_json("POST", "/api/settings", {"output_dir": "/output"})
+          code, _ = req_json("POST", "/api/settings", {"output_dir": "/media/Out"})
           assert code == 200, code
 
-          code, imported = req_json("POST", "/api/import", {"paths": ["/media/Show"]})
+          code, imported = req_json("POST", "/api/import", {"paths": ["/output/Show"]})
           assert code == 200, code
           assert len(imported["groups"]) == 1, imported
           assert imported["groups"][0]["matched_count"] == 1, imported["groups"]
@@ -194,7 +271,7 @@ jobs:
           assert len(jobs) == 1, jobs
           assert jobs[0]["status"] == "done", jobs[0]
           out_path = jobs[0]["output_path"]
-          assert out_path.startswith("/output/"), out_path
+          assert out_path.startswith("/media/Out/"), out_path
 
           probe_out = subprocess.check_output(
               ["docker", "exec", "mkv-hub-ci", "mkvmerge", "-J", out_path],
