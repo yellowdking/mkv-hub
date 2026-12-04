@@ -180,7 +180,14 @@ def map_language_label(
         return "简英"
     if "繁英" in track_name or ("繁" in track_name and "英" in track_name):
         return "繁英"
-    if "双语" in track_name or "bilingual" in name_low:
+    if "中日" in track_name:
+        return "简日"
+    if "中英" in track_name:
+        return "简英"
+    if (
+        any(k in track_name for k in ("中韩", "简韩", "繁韩", "双语"))
+        or "bilingual" in name_low
+    ):
         return "双语"
     if any(k in track_name for k in ("特效", "歌词")) or any(
         k in name_low for k in ("signs", "songs", "oped", "effects")
@@ -217,6 +224,98 @@ def map_language_label(
             return "韩语"
 
     return "未知"
+
+
+_CHANNEL_LAYOUT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b7\.1\b"), "7.1"),
+    (re.compile(r"\b6\.1\b"), "6.1"),
+    (re.compile(r"\b5\.1\b"), "5.1"),
+    (re.compile(r"\b5\.0\b"), "5.0"),
+    (re.compile(r"\b4\.0\b|\bquad\b", re.I), "4.0"),
+    (re.compile(r"\b2\.1\b"), "2.1"),
+    (re.compile(r"\b2\.0\b|\bstereo\b", re.I), "2.0"),
+    (re.compile(r"\b1\.0\b|\bmono\b", re.I), "1.0"),
+)
+
+_CHANNEL_COUNT_MAP: dict[int, str] = {
+    8: "7.1",
+    7: "6.1",
+    6: "5.1",
+    5: "5.0",
+    4: "4.0",
+    3: "2.1",
+    2: "2.0",
+    1: "1.0",
+}
+
+
+def _normalize_audio_codec_base(codec: str) -> str:
+    raw = codec.strip()
+    if not raw:
+        return ""
+    low = raw.lower()
+    if "truehd" in low or "a_truehd" in low or "mlp" in low:
+        return "TrueHD"
+    if "dts-hd" in low or "dts hd" in low or "dts_hd" in low:
+        if "master" in low or re.search(r"\bma\b", low):
+            return "DTS-HD.MA"
+        if "high resolution" in low or re.search(r"\bhra?\b", low):
+            return "DTS-HD.HR"
+        return "DTS-HD"
+    if "dts:x" in low or "dtsx" in low:
+        return "DTS-X"
+    if "dts" in low:
+        return "DTS"
+    if (
+        "e-ac-3" in low
+        or "eac3" in low
+        or "ec-3" in low
+        or "ddp" in low
+        or "dd+" in low
+        or "dolby digital plus" in low
+    ):
+        return "DDP"
+    if "ac-3" in low or "ac3" in low or "dolby digital" in low or low == "dd":
+        return "DD"
+    if "flac" in low:
+        return "FLAC"
+    if "aac" in low:
+        return "AAC"
+    if "lpcm" in low or "pcm" in low:
+        return "LPCM"
+    if "opus" in low:
+        return "Opus"
+    if "vorbis" in low:
+        return "Vorbis"
+    if "mp3" in low or "mpeg audio" in low:
+        return "MP3"
+    if "alac" in low:
+        return "ALAC"
+    return re.sub(r"\s+", ".", raw)
+
+
+def _format_channel_label(channels: int = 0, channel_layout: str = "") -> str:
+    layout = (channel_layout or "").strip()
+    if layout:
+        for pat, label in _CHANNEL_LAYOUT_PATTERNS:
+            if pat.search(layout):
+                return label
+    if channels > 0:
+        return _CHANNEL_COUNT_MAP.get(channels, f"{channels}ch")
+    return ""
+
+
+def normalize_audio_codec_label(
+    codec: str,
+    channels: int = 0,
+    channel_layout: str = "",
+) -> str:
+    """Normalize audio codec + channels/layout into a concise scene-style label."""
+    base = _normalize_audio_codec_base(codec)
+    if not base:
+        return ""
+    ch = _format_channel_label(channels, channel_layout)
+    return f"{base}.{ch}" if ch else base
 
 
 def parse_mkvmerge_progress(line: str) -> int | None:
@@ -390,7 +489,141 @@ def build_mkvmerge_command(
     for font_path in plan.attached_fonts:
         cmd.extend(["--attachment-name", Path(font_path).name, "--attach-file", font_path])
 
+    enabled_tracks = [
+        t
+        for t in plan.tracks
+        if t.enabled and (t.source == "external" or t.source_track_id is not None)
+    ]
+    if enabled_tracks:
+        emb_ids = [
+            t.source_track_id
+            for t in enabled_tracks
+            if t.source == "embedded" and t.source_track_id is not None
+        ]
+        reordered_emb = emb_ids != sorted(emb_ids)
+        seen_ext = False
+        ext_before_emb = False
+        for t in enabled_tracks:
+            if t.source == "external":
+                seen_ext = True
+            elif seen_ext:
+                ext_before_emb = True
+                break
+        multi_audio = sum(1 for t in enabled_tracks if t.track_type == "audio") > 1
+        multi_sub = sum(1 for t in enabled_tracks if t.track_type == "subtitle") > 1
+
+        if reordered_emb or ext_before_emb or multi_audio or multi_sub:
+            order_entries: list[str] = []
+            ext_file_idx = 1
+            for t in enabled_tracks:
+                if t.source == "embedded":
+                    order_entries.append(f"0:{t.source_track_id}")
+                else:
+                    order_entries.append(f"{ext_file_idx}:0")
+                    ext_file_idx += 1
+            cmd.extend(["--track-order", ",".join(order_entries)])
+
     return cmd
+
+
+def _extract_resolution(pixel_dimensions: str) -> str:
+    m = re.match(r"^\s*(\d+)\s*[xX×]\s*(\d+)\s*$", pixel_dimensions or "")
+    if not m:
+        return ""
+    w = int(m.group(1))
+    h = int(m.group(2))
+    if w >= 3800 or h >= 2100:
+        return "2160p"
+    if w >= 1900 or h >= 1000:
+        return "1080p"
+    if w >= 1200 or h >= 700:
+        return "720p"
+    if h >= 540:
+        return "576p"
+    if h > 0:
+        return "480p"
+    return ""
+
+
+def _normalize_video_codec(codec: str, codec_id: str = "") -> str:
+    combined = f"{codec} {codec_id}".lower()
+    if not combined.strip():
+        return ""
+    if "hevc" in combined or "h.265" in combined or "h265" in combined or "mpegh" in combined:
+        return "HEVC"
+    if "avc" in combined or "h.264" in combined or "h264" in combined or "mpeg-4p10" in combined or "mpeg4/iso/avc" in combined:
+        return "AVC"
+    if "av1" in combined or "aomedia" in combined:
+        return "AV1"
+    if "vp9" in combined:
+        return "VP9"
+    if "vc-1" in combined or "vc1" in combined:
+        return "VC-1"
+    if "mpeg-2" in combined or "mpeg2" in combined:
+        return "MPEG-2"
+    return codec.strip()
+
+
+def _detect_hdr_type(raw_track: dict, props: dict) -> str:
+    codec = str(raw_track.get("codec") or "").lower()
+    codec_id = str(props.get("codec_id") or "").lower()
+    track_name = str(props.get("track_name") or "").lower()
+    for key in props:
+        k_low = str(key).lower()
+        if (k_low.startswith("dolby_vision") or k_low.startswith("dovi")) and props[key]:
+            return "DV"
+    if any(tok in f"{codec} {codec_id} {track_name}" for tok in ("dolby vision", "dovi", "dvhe", "dvh1")):
+        return "DV"
+
+    transfer = props.get("color_transfer_characteristics", props.get("colour_transfer_characteristics"))
+    if transfer in (16, 18, "16", "18"):
+        return "HDR"
+    if isinstance(transfer, str) and any(tok in transfer.lower() for tok in ("2084", "pq", "hlg", "b67")):
+        return "HDR"
+    if props.get("max_content_light") or props.get("max_frame_light") or props.get("hdr"):
+        return "HDR"
+    if "hdr" in track_name:
+        return "HDR"
+    return ""
+
+
+def _extract_tag_source_id(raw_track: dict, props: dict) -> str:
+    for key in ("tag_source_id", "SOURCE_ID", "source_id"):
+        val = props.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    tags = raw_track.get("tags")
+    if isinstance(tags, dict):
+        for key in ("SOURCE_ID", "source_id", "tag_source_id"):
+            val = tags.get(key)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+    val = raw_track.get("tag_source_id")
+    return str(val).strip() if val is not None else ""
+
+
+def _same_audio_language(prev: EmbeddedTrack, curr: EmbeddedTrack) -> bool:
+    if prev.language_label != "未知" and curr.language_label != "未知":
+        return prev.language_label == curr.language_label
+    p_lang = (prev.language or "").strip().lower().split("-")[0]
+    c_lang = (curr.language or "").strip().lower().split("-")[0]
+    return bool(p_lang and c_lang and p_lang != "und" and p_lang == c_lang)
+
+
+def _is_compat_core_pair(prev: EmbeddedTrack, curr: EmbeddedTrack) -> bool:
+    if not _same_audio_language(prev, curr):
+        return False
+    prev_base = _normalize_audio_codec_base(prev.codec)
+    curr_base = _normalize_audio_codec_base(curr.codec)
+    pair_ok = (prev_base in ("TrueHD", "DDP") and curr_base == "DD") or (
+        prev_base.startswith("DTS-HD") and curr_base == "DTS"
+    )
+    if not pair_ok:
+        return False
+    # Exclude >= 6ch main track followed by <= 2ch commentary track
+    if prev.channels >= 6 and 0 < curr.channels <= 2:
+        return False
+    return True
 
 
 def _parse_probe_json(video_path: str, raw_json: str) -> MediaProbeResult:
@@ -406,6 +639,10 @@ def _parse_probe_json(video_path: str, raw_json: str) -> MediaProbeResult:
     )
 
     tracks: list[EmbeddedTrack] = []
+    resolution = ""
+    video_codec = ""
+    hdr_type = ""
+
     for raw_track in data.get("tracks") or []:
         if not isinstance(raw_track, dict):
             continue
@@ -418,6 +655,7 @@ def _parse_probe_json(video_path: str, raw_json: str) -> MediaProbeResult:
             continue
 
         props = raw_track.get("properties") or {}
+        codec = str(raw_track.get("codec") or "")
         language = str(props.get("language") or "und")
         language_ietf = str(props.get("language_ietf") or "")
         track_name = str(props.get("track_name") or "")
@@ -426,24 +664,72 @@ def _parse_probe_json(video_path: str, raw_json: str) -> MediaProbeResult:
             if language_ietf and language_ietf.lower() != "und"
             else language
         )
+        tag_source_id = _extract_tag_source_id(raw_track, props)
+
+        channels = 0
+        channel_layout = ""
+        codec_label = ""
+        if track_type == "video":
+            if not resolution:
+                resolution = _extract_resolution(str(props.get("pixel_dimensions") or ""))
+            if not video_codec:
+                video_codec = _normalize_video_codec(
+                    codec, str(props.get("codec_id") or "")
+                )
+            detected_hdr = _detect_hdr_type(raw_track, props)
+            if detected_hdr == "DV" or (detected_hdr == "HDR" and not hdr_type):
+                hdr_type = detected_hdr
+        elif track_type == "audio":
+            try:
+                channels = int(props.get("audio_channels") or 0)
+            except (TypeError, ValueError):
+                channels = 0
+            channel_layout = str(
+                props.get("audio_channel_layout") or props.get("channel_layout") or ""
+            )
+            codec_label = normalize_audio_codec_label(codec, channels, channel_layout)
+
         tracks.append(
             EmbeddedTrack(
                 track_id=int(raw_track["id"]),
                 track_type=track_type,
-                codec=str(raw_track.get("codec") or ""),
+                codec=codec,
                 language=effective_lang or "und",
                 language_label=map_language_label(language, language_ietf, track_name),
                 track_name=track_name,
                 is_default=bool(props.get("default_track", False)),
                 is_forced=bool(props.get("forced_track", False)),
+                channels=channels,
+                channel_layout=channel_layout,
+                codec_label=codec_label,
+                tag_source_id=tag_source_id,
             )
         )
+
+    prev_audio: EmbeddedTrack | None = None
+    prev_sub: EmbeddedTrack | None = None
+    for track in tracks:
+        if track.track_type == "audio":
+            if prev_audio is not None and _is_compat_core_pair(prev_audio, track):
+                track.is_compat_core = True
+            prev_audio = track
+        elif track.track_type == "subtitle":
+            if (
+                prev_sub is not None
+                and prev_sub.tag_source_id
+                and track.tag_source_id == prev_sub.tag_source_id
+            ):
+                track.is_duplicate_sub = True
+            prev_sub = track
 
     return MediaProbeResult(
         path=video_path,
         container=container_type,
         duration_ms=duration_ms,
         tracks=tracks,
+        resolution=resolution,
+        video_codec=video_codec,
+        hdr_type=hdr_type,
     )
 
 
