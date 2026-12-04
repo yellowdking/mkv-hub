@@ -29,16 +29,36 @@ from mkv_hub.contracts import (
 
 class ContractsSmokeTest(unittest.TestCase):
     def test_version_and_language_mappings_complete(self) -> None:
-        self.assertEqual(__version__, "0.4.0")
+        self.assertEqual(__version__, "0.5.0")
         self.assertEqual(
             LANGUAGE_LABELS,
-            ("双语", "简英", "繁英", "简日", "繁日", "简体", "繁体", "英语", "日语", "韩语", "特效", "未知"),
+            (
+                "双语",
+                "简体",
+                "繁体",
+                "英语",
+                "日语",
+                "韩语",
+                "粤语",
+                "西班牙语",
+                "法语",
+                "德语",
+                "俄语",
+                "特效",
+                "未知",
+            ),
         )
+        for forbidden in ("简英", "简日", "繁英", "繁日"):
+            self.assertNotIn(forbidden, LANGUAGE_LABELS)
+            self.assertNotIn(forbidden, LANGUAGE_MAPPINGS)
+            self.assertNotIn(forbidden, BILINGUAL_LABELS)
         self.assertEqual(LANGUAGE_MAPPINGS["双语"], ("zh", "chi"))
-        self.assertEqual(
-            BILINGUAL_LABELS,
-            frozenset({"双语", "简英", "繁英", "简日", "繁日"}),
-        )
+        self.assertEqual(LANGUAGE_MAPPINGS["粤语"], ("yue", "chi"))
+        self.assertEqual(LANGUAGE_MAPPINGS["西班牙语"], ("es", "spa"))
+        self.assertEqual(LANGUAGE_MAPPINGS["法语"], ("fr", "fra"))
+        self.assertEqual(LANGUAGE_MAPPINGS["德语"], ("de", "deu"))
+        self.assertEqual(LANGUAGE_MAPPINGS["俄语"], ("ru", "rus"))
+        self.assertEqual(BILINGUAL_LABELS, frozenset({"双语"}))
         self.assertEqual(DEFAULT_PRIORITY_KEY, "双语优先")
         self.assertIn(".mpls", VIDEO_EXTENSIONS)
         for label in LANGUAGE_LABELS:
@@ -49,16 +69,24 @@ class ContractsSmokeTest(unittest.TestCase):
 
     def test_priority_presets_cover_all_labels(self) -> None:
         preset_keys = list(DEFAULT_PRIORITY_PRESETS.keys())
-        self.assertEqual(preset_keys[0], "双语优先")
-        for required in ("双语优先", "简体优先", "繁体优先", "简英优先", "简日优先", "繁日优先"):
-            self.assertIn(required, DEFAULT_PRIORITY_PRESETS)
+        self.assertEqual(
+            preset_keys,
+            ["双语优先", "简体优先", "繁体优先", "原样保留"],
+        )
+        for forbidden_key in ("简英优先", "简日优先", "繁日优先", "繁英优先"):
+            self.assertNotIn(forbidden_key, DEFAULT_PRIORITY_PRESETS)
         for preset_name, order in DEFAULT_PRIORITY_PRESETS.items():
-            self.assertEqual(
-                set(order),
-                set(LANGUAGE_LABELS),
-                f"Preset {preset_name} missing or extra labels",
-            )
-            self.assertEqual(len(order), len(LANGUAGE_LABELS))
+            for forbidden in ("简英", "简日", "繁英", "繁日"):
+                self.assertNotIn(forbidden, order)
+            if preset_name == "原样保留":
+                self.assertEqual(order, [])
+            else:
+                self.assertEqual(
+                    set(order),
+                    set(LANGUAGE_LABELS),
+                    f"Preset {preset_name} missing or extra labels",
+                )
+                self.assertEqual(len(order), len(LANGUAGE_LABELS))
         self.assertEqual(SUBTITLE_FORMAT_PRIORITY[0], ".ass")
 
     def test_core_dataclasses_instantiate(self) -> None:
@@ -89,7 +117,10 @@ class ContractsSmokeTest(unittest.TestCase):
         )
         self.assertEqual(preset.duplicate_policy, "rename")
         self.assertEqual(preset.default_priority_key, "双语优先")
-        self.assertTrue(preset.drop_compat_audio)
+        self.assertTrue(preset.keep_original_audio)
+        self.assertTrue(preset.keep_original_subs)
+        self.assertFalse(preset.attach_fonts)
+        self.assertFalse(preset.drop_compat_audio)
         self.assertEqual(settings.concurrency, 1)
         self.assertEqual(settings.input_dir, "")
         self.assertEqual(settings.output_dir, "")
@@ -99,9 +130,9 @@ class ContractsSmokeTest(unittest.TestCase):
         self.assertEqual(settings.makemkv_key_source, "")
         self.assertEqual(settings.default_priority_key, "双语优先")
         self.assertTrue(settings.keep_original_audio)
-        self.assertFalse(settings.keep_original_subs)
-        self.assertTrue(settings.attach_fonts)
-        self.assertTrue(settings.drop_compat_audio)
+        self.assertTrue(settings.keep_original_subs)
+        self.assertFalse(settings.attach_fonts)
+        self.assertFalse(settings.drop_compat_audio)
         self.assertEqual(pl.duration_seconds, 0.0)
         self.assertEqual(pl.size_bytes, 0)
         self.assertEqual(pl.chapter_count, 0)

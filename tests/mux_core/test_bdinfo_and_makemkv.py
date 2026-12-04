@@ -57,6 +57,8 @@ Codec                           Language        Bitrate         Description
 Dolby TrueHD/Atmos Audio        English         3800 kbps       7.1 / 48 kHz / 3800 kbps / 24-bit (AC3 Embedded: 5.1 / 48 kHz / 640 kbps)
 DTS-HD Master Audio             Japanese        2100 kbps       5.1 / 48 kHz / 2100 kbps / 24-bit (DTS Core: 5.1 / 48 kHz / 1509 kbps)
 Dolby Digital Plus Audio        Chinese         768 kbps        5.1 / 48 kHz / 768 kbps
+Dolby Digital Audio             Spanish         640 kbps        5.1 / 48 kHz / 640 kbps
+DTS Audio                       Cantonese       768 kbps        5.1 / 48 kHz / 768 kbps
 
 SUBTITLES:
 
@@ -65,6 +67,9 @@ Codec                           Language        Bitrate         Description
 Presentation Graphics           Chinese         45.00 kbps      Traditional
 Presentation Graphics           Chinese         12.00 kbps      Forced
 Presentation Graphics           English         32.00 kbps
+Presentation Graphics           French          28.00 kbps
+Presentation Graphics           German          26.00 kbps      Commentary
+Presentation Graphics           Russian         24.00 kbps
 """
         parsed = parse_bdinfo(raw)
         self.assertEqual(parsed.disc_title, "Frieren Beyond Journey's End")
@@ -73,7 +78,7 @@ Presentation Graphics           English         32.00 kbps
         self.assertEqual(parsed.video_codec, "HEVC")
         self.assertEqual(parsed.hdr_type, "DV")
 
-        self.assertEqual(len(parsed.audio_tracks), 3)
+        self.assertEqual(len(parsed.audio_tracks), 5)
         self.assertEqual(parsed.audio_tracks[0].language_label, "英语")
         self.assertEqual(parsed.audio_tracks[0].track_name, "TrueHD.7.1")
         self.assertTrue(parsed.audio_tracks[0].has_compat_core)
@@ -86,7 +91,13 @@ Presentation Graphics           English         32.00 kbps
         self.assertEqual(parsed.audio_tracks[2].track_name, "DDP.5.1")
         self.assertFalse(parsed.audio_tracks[2].has_compat_core)
 
-        self.assertEqual(len(parsed.subtitle_tracks), 3)
+        self.assertEqual(parsed.audio_tracks[3].language_label, "西班牙语")
+        self.assertEqual(parsed.audio_tracks[3].track_name, "DD.5.1")
+
+        self.assertEqual(parsed.audio_tracks[4].language_label, "粤语")
+        self.assertEqual(parsed.audio_tracks[4].track_name, "DTS.5.1")
+
+        self.assertEqual(len(parsed.subtitle_tracks), 6)
         self.assertEqual(parsed.subtitle_tracks[0].language_label, "繁体")
         self.assertEqual(parsed.subtitle_tracks[0].track_name, "Traditional")
         self.assertFalse(parsed.subtitle_tracks[0].is_forced)
@@ -96,7 +107,16 @@ Presentation Graphics           English         32.00 kbps
         self.assertTrue(parsed.subtitle_tracks[1].is_forced)
 
         self.assertEqual(parsed.subtitle_tracks[2].language_label, "英语")
-        self.assertEqual(parsed.subtitle_tracks[2].track_name, "英语")
+        self.assertEqual(parsed.subtitle_tracks[2].track_name, "")
+
+        self.assertEqual(parsed.subtitle_tracks[3].language_label, "法语")
+        self.assertEqual(parsed.subtitle_tracks[3].track_name, "")
+
+        self.assertEqual(parsed.subtitle_tracks[4].language_label, "德语")
+        self.assertEqual(parsed.subtitle_tracks[4].track_name, "Commentary")
+
+        self.assertEqual(parsed.subtitle_tracks[5].language_label, "俄语")
+        self.assertEqual(parsed.subtitle_tracks[5].track_name, "")
 
     def test_makemkv_defaults_set_key_and_refresh_beta_key(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

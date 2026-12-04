@@ -155,7 +155,7 @@ class EndToEndSmokeTest(unittest.TestCase):
             keep_original_audio=True,
             keep_original_subs=False,
             attach_fonts=True,
-            default_priority_key="简日优先",
+            default_priority_key="双语优先",
             duplicate_policy="rename",
             output_dir=str(self.out_dir),
         )
@@ -179,13 +179,15 @@ class EndToEndSmokeTest(unittest.TestCase):
         self.assertEqual(len(ep1_ext_subs), 2)
         default_subs = [t for t in ep1_plan.tracks if t.track_type == "subtitle" and t.is_default]
         self.assertEqual(len(default_subs), 1)
-        self.assertEqual(default_subs[0].language_label, "简日")
+        self.assertEqual(default_subs[0].language_label, "双语")
+        self.assertEqual(default_subs[0].bcp47, "zh-Hans")
         self.assertTrue(default_subs[0].needs_transcode)
         self.assertEqual(ep1_plan.attached_fonts, [str(self.font_path)])
 
         ep2_plan = next(p for p in plans if p.video.path == str(self.ep2))
         ep2_default = next(t for t in ep2_plan.tracks if t.track_type == "subtitle" and t.is_default)
-        self.assertEqual(ep2_default.language_label, "繁日")
+        self.assertEqual(ep2_default.language_label, "双语")
+        self.assertEqual(ep2_default.bcp47, "zh-Hant")
         self.assertFalse(ep2_default.needs_transcode)
 
         queue = MuxQueueManager(backend, concurrency=2, duplicate_policy="rename")
@@ -232,6 +234,9 @@ class EndToEndSmokeTest(unittest.TestCase):
             self.assertEqual(
                 init_state["settings"]["default_priority_key"], "双语优先"
             )
+            self.assertTrue(init_state["settings"]["keep_original_subs"])
+            self.assertFalse(init_state["settings"]["attach_fonts"])
+            self.assertFalse(init_state["settings"]["drop_compat_audio"])
             self.assertIn("双语优先", init_state["priority_keys"])
 
             status, state = _http_json(
@@ -239,7 +244,7 @@ class EndToEndSmokeTest(unittest.TestCase):
                 "POST",
                 "/api/settings",
                 {
-                    "default_priority_key": "简日优先",
+                    "default_priority_key": "双语优先",
                     "duplicate_policy": "rename",
                     "input_dir": str(self.library_dir),
                     "output_dir": str(self.out_dir),
@@ -249,7 +254,7 @@ class EndToEndSmokeTest(unittest.TestCase):
                 },
             )
             self.assertEqual(status, 200)
-            self.assertEqual(state["settings"]["default_priority_key"], "简日优先")
+            self.assertEqual(state["settings"]["default_priority_key"], "双语优先")
 
             # Scan library_dir via /api/media/scan and verify Anime folder is discovered.
             status, scan_state = _http_json(base_url, "POST", "/api/media/scan", {})
@@ -280,7 +285,7 @@ class EndToEndSmokeTest(unittest.TestCase):
             self.assertTrue(
                 any(
                     t["source"] == "external"
-                    and t["language_label"] == "简日"
+                    and t["language_label"] == "双语"
                     and t["is_default"]
                     for t in ep1_plan["tracks"]
                 )

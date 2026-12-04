@@ -127,16 +127,16 @@ class MuxCorePlannerTest(unittest.TestCase):
                 ],
             )
             bindings = [
-                _binding("s_srt", "v1", inv.subtitles[0].path, "简日"),
-                _binding("s_ass", "v1", inv.subtitles[1].path, "简日"),
+                _binding("s_srt", "v1", inv.subtitles[0].path, "双语"),
+                _binding("s_ass", "v1", inv.subtitles[1].path, "双语"),
                 _binding("s_chs", "v1", inv.subtitles[2].path, "简体"),
             ]
             core = MuxCore(FakeMuxBackend())
             preset = MuxPreset(
                 id="p1",
-                name="简日优先",
+                name="双语优先",
                 keep_original_subs=True,
-                default_priority_key="简日优先",
+                default_priority_key="双语优先",
             )
             plan = core.build_episode_plan(v, probe, bindings, inv, preset)
 
@@ -160,6 +160,20 @@ class MuxCorePlannerTest(unittest.TestCase):
             ]
             self.assertEqual(len(defaults_chs), 1)
             self.assertEqual(defaults_chs[0].track_key, "ext:s_chs")
+
+            # Switch preset to 原样保留 -> preserves existing embedded default without language re-ranking.
+            preset_keep = MuxPreset(
+                id="p3",
+                name="原样保留",
+                keep_original_subs=True,
+                default_priority_key="原样保留",
+            )
+            plan_keep = core.build_episode_plan(v, probe, bindings, inv, preset_keep)
+            defaults_keep = [
+                t for t in plan_keep.tracks if t.track_type == "subtitle" and t.is_default
+            ]
+            self.assertEqual(len(defaults_keep), 1)
+            self.assertEqual(defaults_keep[0].track_key, "emb:subtitle:2")
 
     def test_effects_track_default_and_forced_rules(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -270,7 +284,7 @@ class MuxCorePlannerTest(unittest.TestCase):
                 _binding("s1", "v1", ass1, "简体", encoding="gb18030", needs_transcode=True, fonts=["FZLanTing"]),
                 _binding("s2", "v1", ass2, "繁体", encoding="utf-8", needs_transcode=False, fonts=["MissingFont"]),
                 _binding("s3", "v1", idx_missing, "英语", recommended=True),
-                _binding("s4", None, unmatched_ass, "简日", recommended=False, fonts=["FZLanTing"]),
+                _binding("s4", None, unmatched_ass, "双语", recommended=False, fonts=["FZLanTing"]),
             ]
             override = EpisodeOverride(
                 video_id="v1",
@@ -283,7 +297,15 @@ class MuxCorePlannerTest(unittest.TestCase):
             )
             sub_engine = _StubSubEngine()
             core = MuxCore(FakeMuxBackend())
-            preset = MuxPreset(id="default", name="默认")
+            # Default preset has attach_fonts=False -> zero font resolution calls by default.
+            default_preset = MuxPreset(id="default", name="默认")
+            plan_no_fonts = core.build_episode_plan(
+                v, probe, bindings, inv, default_preset, override=override, sub_engine=sub_engine
+            )
+            self.assertEqual(plan_no_fonts.attached_fonts, [])
+            self.assertEqual(sub_engine.calls, [])
+
+            preset = MuxPreset(id="default", name="默认", attach_fonts=True)
 
             plan = core.build_episode_plan(
                 v, probe, bindings, inv, preset, override=override, sub_engine=sub_engine
@@ -478,7 +500,7 @@ class MuxCorePlannerTest(unittest.TestCase):
             )
             bindings2 = [
                 _binding("s_en", "v1", sub_eng, "英语"),
-                _binding("s_bi", "v1", sub_bi, "简英"),
+                _binding("s_bi", "v1", sub_bi, "双语"),
             ]
             plan_ext_default_first = core.build_episode_plan(v, probe, bindings2, inv2, preset)
             ext_keys = [t.track_key for t in plan_ext_default_first.tracks if t.source == "external"]
@@ -530,8 +552,8 @@ class MuxCorePlannerTest(unittest.TestCase):
                     EmbeddedTrack(0, "video", "AVC", is_default=True),
                     EmbeddedTrack(1, "audio", "DTS-HD Master Audio", "eng", "英语", channels=6, codec_label="DTS-HD.MA.5.1", is_default=True),
                     EmbeddedTrack(2, "subtitle", "HDMV PGS", "eng", "英语", is_default=True),
-                    EmbeddedTrack(3, "subtitle", "HDMV PGS", "chi", "简英", is_default=False),
-                    EmbeddedTrack(4, "subtitle", "HDMV PGS", "chi", "简英", is_default=False, is_duplicate_sub=True),
+                    EmbeddedTrack(3, "subtitle", "HDMV PGS", "chi", "双语", is_default=False),
+                    EmbeddedTrack(4, "subtitle", "HDMV PGS", "chi", "双语", is_default=False, is_duplicate_sub=True),
                 ],
             )
             inv = ScanInventory(videos=[bd_video])
@@ -585,6 +607,85 @@ class MuxCorePlannerTest(unittest.TestCase):
             self.assertEqual(job.title, release_name)
             job_raw_mpls = qm.enqueue(plan, title="00001.mpls")
             self.assertEqual(job_raw_mpls.title, release_name)
+
+    def test_v050_mpls_primary_default_flags_and_blank_track_names(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            v1 = _video("v1", "00001.mpls", tmp)
+            v2 = _video("v2", "00002.mpls", tmp)
+            # Simulate Blu-ray MPLS / MPEG-TS probe where default_track=False on ALL streams
+            # and container has internal track_name strings that must NOT auto-fill PlannedTrack.track_name.
+            probe1 = MediaProbeResult(
+                path=v1.path,
+                tracks=[
+                    EmbeddedTrack(0, "video", "AVC", track_name="MPEG-4 AVC Video", is_default=False),
+                    EmbeddedTrack(
+                        1,
+                        "audio",
+                        "DTS-HD Master Audio",
+                        "spa",
+                        "西班牙语",
+                        track_name="Surround 5.1",
+                        channels=6,
+                        codec_label="DTS-HD.MA.5.1",
+                        is_default=False,
+                    ),
+                    EmbeddedTrack(
+                        2,
+                        "audio",
+                        "AC-3",
+                        "spa",
+                        "西班牙语",
+                        track_name="Compat Core",
+                        channels=6,
+                        codec_label="DD.5.1",
+                        is_default=False,
+                        is_compat_core=True,
+                    ),
+                    EmbeddedTrack(
+                        3,
+                        "subtitle",
+                        "HDMV PGS",
+                        "spa",
+                        "西班牙语",
+                        track_name="Spanish PGS",
+                        is_default=False,
+                    ),
+                ],
+            )
+            probe2 = MediaProbeResult(path=v2.path, tracks=list(probe1.tracks))
+            inv = ScanInventory(videos=[v1, v2])
+            core = MuxCore(FakeMuxBackend())
+            preset = MuxPreset(id="default", name="双语优先")
+
+            plan1 = core.build_episode_plan(v1, probe1, [], inv, preset)
+            by_key = {t.track_key: t for t in plan1.tracks}
+
+            # Video & first enabled audio MUST get is_default=True; compat audio stays enabled (drop_compat_audio=False).
+            self.assertTrue(by_key["emb:video:0"].is_default)
+            self.assertTrue(by_key["emb:audio:1"].is_default)
+            self.assertTrue(by_key["emb:audio:2"].enabled)
+            self.assertFalse(by_key["emb:audio:2"].is_default)
+            self.assertTrue(by_key["emb:subtitle:3"].enabled)
+            # All track names are blank unless overridden by BDInfo or user input.
+            self.assertTrue(all(t.track_name == "" for t in plan1.tracks))
+
+            # Disabling audio:1 on v1 promotes audio:2 to default, and group sync propagates cleanly to v2.
+            ovr1 = EpisodeOverride(
+                video_id="v1",
+                track_overrides={"emb:audio:1": TrackOverride(enabled=False)},
+            )
+            plan1_disabled = core.build_episode_plan(v1, probe1, [], inv, preset, override=ovr1)
+            by_key_dis = {t.track_key: t for t in plan1_disabled.tracks}
+            self.assertFalse(by_key_dis["emb:audio:1"].is_default)
+            self.assertTrue(by_key_dis["emb:audio:2"].is_default)
+
+            plan2 = core.build_episode_plan(v2, probe2, [], inv, preset)
+            synced = core.apply_group_policy(plan1_disabled, [plan2], {})[0]
+            by_key_sync = {t.track_key: t for t in synced.tracks}
+            self.assertFalse(by_key_sync["emb:audio:1"].enabled)
+            self.assertFalse(by_key_sync["emb:audio:1"].is_default)
+            self.assertTrue(by_key_sync["emb:audio:2"].enabled)
+            self.assertTrue(by_key_sync["emb:audio:2"].is_default)
 
 
 class MuxQueueManagerTest(unittest.TestCase):

@@ -6,6 +6,7 @@ const state = {
   authMode: null,
   makemkvUnlockClicks: 0,
   makemkvUnlockTimer: null,
+  reorderingTrack: false,
 };
 
 const fsState = {
@@ -43,8 +44,47 @@ const SOURCE_LABELS = {
 
 const SUB_EXTS = new Set([".ass", ".ssa", ".srt", ".vtt", ".sup", ".idx", ".sub"]);
 
+const PREF_PREFIX = "mkvhub.";
+const DEFAULT_SIDEBAR_WIDTH = 260;
+const MIN_SIDEBAR_WIDTH = 180;
+const MAX_SIDEBAR_WIDTH = 560;
+const DEFAULT_EPISODE_RATIO = 42;
+const MIN_EPISODE_RATIO = 18;
+const MAX_EPISODE_RATIO = 78;
+const MIN_SECTION_HEIGHT = 80;
+const MAX_SECTION_HEIGHT = 640;
+
 function $(id) {
   return document.getElementById(id);
+}
+
+function readPref(key, fallback = null) {
+  try {
+    const val = window.localStorage.getItem(PREF_PREFIX + key);
+    return val === null ? fallback : val;
+  } catch {
+    return fallback;
+  }
+}
+
+function writePref(key, val) {
+  try {
+    window.localStorage.setItem(PREF_PREFIX + key, String(val));
+  } catch {
+    // ignore storage quota or privacy restrictions
+  }
+}
+
+function removePref(key) {
+  try {
+    window.localStorage.removeItem(PREF_PREFIX + key);
+  } catch {
+    // ignore storage restrictions
+  }
+}
+
+function clamp(num, min, max) {
+  return Math.max(min, Math.min(max, num));
 }
 
 function showToast(msg, kind = "error") {
@@ -128,6 +168,224 @@ function switchTab(tabName) {
   });
   document.querySelectorAll(".tab-panel").forEach((panel) => {
     panel.classList.toggle("active", panel.id === `tab-${tabName}`);
+  });
+}
+
+function syncLeftSplitterVisibility() {
+  const epSection = $("episode-section");
+  const splitterLeft = $("splitter-left");
+  if (!epSection || !splitterLeft) return;
+  const visible =
+    !epSection.classList.contains("hidden") &&
+    !epSection.classList.contains("collapsed");
+  splitterLeft.classList.toggle("hidden", !visible);
+}
+
+function setSidebarCollapsed(collapsed, persist = true) {
+  const split = $("workbench-split");
+  const expandBtn = $("btn-expand-sidebar");
+  if (split) {
+    split.classList.toggle("sidebar-collapsed", Boolean(collapsed));
+  }
+  if (expandBtn) {
+    expandBtn.classList.toggle("hidden", !collapsed);
+  }
+  if (persist) {
+    writePref("sidebarCollapsed", collapsed ? "1" : "0");
+  }
+}
+
+function setCollapsibleState(headEl, collapsed, persist = true) {
+  const targetId = headEl.dataset.collapseTarget;
+  const key = headEl.dataset.collapseKey;
+  const targetEl = targetId ? $(targetId) : null;
+  if (!targetEl) return;
+  targetEl.classList.toggle("collapsed", Boolean(collapsed));
+  const chev = headEl.querySelector(".chevron");
+  if (chev) {
+    chev.textContent = collapsed ? "▸" : "▾";
+  }
+  if (key === "episodes") {
+    syncLeftSplitterVisibility();
+  }
+  if (persist && key) {
+    writePref(`collapse.${key}`, collapsed ? "1" : "0");
+  }
+}
+
+function initLayoutAndSplitters() {
+  const sourcePane = $("source-pane");
+  const savedWidth = Number(readPref("sidebarWidth", DEFAULT_SIDEBAR_WIDTH));
+  const initWidth = Number.isFinite(savedWidth)
+    ? clamp(Math.round(savedWidth), MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH)
+    : DEFAULT_SIDEBAR_WIDTH;
+  if (sourcePane) {
+    sourcePane.style.setProperty("--sidebar-w", `${initWidth}px`);
+  }
+
+  const savedRatio = Number(readPref("episodeRatio", DEFAULT_EPISODE_RATIO));
+  const initRatio = Number.isFinite(savedRatio)
+    ? clamp(Math.round(savedRatio), MIN_EPISODE_RATIO, MAX_EPISODE_RATIO)
+    : DEFAULT_EPISODE_RATIO;
+  if (sourcePane) {
+    sourcePane.style.setProperty("--ep-ratio", `${initRatio}%`);
+  }
+
+  const sidebarCollapsed = readPref("sidebarCollapsed", "0") === "1";
+  setSidebarCollapsed(sidebarCollapsed, false);
+
+  document.querySelectorAll(".collapsible-head").forEach((headEl) => {
+    const key = headEl.dataset.collapseKey;
+    const isCollapsed = key ? readPref(`collapse.${key}`, "0") === "1" : false;
+    setCollapsibleState(headEl, isCollapsed, false);
+    headEl.addEventListener("click", (e) => {
+      if (e.target.closest("button, select, input, a")) return;
+      const targetEl = $(headEl.dataset.collapseTarget);
+      if (!targetEl) return;
+      const nextCollapsed = !targetEl.classList.contains("collapsed");
+      setCollapsibleState(headEl, nextCollapsed, true);
+    });
+  });
+
+  $("btn-collapse-sidebar")?.addEventListener("click", () => {
+    setSidebarCollapsed(true, true);
+  });
+  $("btn-expand-sidebar")?.addEventListener("click", () => {
+    setSidebarCollapsed(false, true);
+  });
+
+  // 1) Main horizontal splitter (.source-pane <-> .inspector-pane)
+  const splitterMain = $("splitter-main");
+  if (splitterMain && sourcePane) {
+    splitterMain.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      splitterMain.setPointerCapture(e.pointerId);
+      splitterMain.classList.add("active");
+      document.body.classList.add("resizing-col");
+      const startX = e.clientX;
+      const startWidth = sourcePane.getBoundingClientRect().width;
+      let currentWidth = startWidth;
+
+      const onMove = (ev) => {
+        currentWidth = clamp(
+          Math.round(startWidth + (ev.clientX - startX)),
+          MIN_SIDEBAR_WIDTH,
+          MAX_SIDEBAR_WIDTH
+        );
+        sourcePane.style.setProperty("--sidebar-w", `${currentWidth}px`);
+      };
+      const onEnd = () => {
+        splitterMain.classList.remove("active");
+        document.body.classList.remove("resizing-col");
+        splitterMain.removeEventListener("pointermove", onMove);
+        splitterMain.removeEventListener("pointerup", onEnd);
+        splitterMain.removeEventListener("pointercancel", onEnd);
+        writePref("sidebarWidth", currentWidth);
+      };
+      splitterMain.addEventListener("pointermove", onMove);
+      splitterMain.addEventListener("pointerup", onEnd);
+      splitterMain.addEventListener("pointercancel", onEnd);
+    });
+
+    splitterMain.addEventListener("dblclick", () => {
+      sourcePane.style.setProperty("--sidebar-w", `${DEFAULT_SIDEBAR_WIDTH}px`);
+      writePref("sidebarWidth", DEFAULT_SIDEBAR_WIDTH);
+    });
+  }
+
+  // 2) Left vertical splitter (#source-section <-> #episode-section)
+  const splitterLeft = $("splitter-left");
+  if (splitterLeft && sourcePane) {
+    splitterLeft.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      splitterLeft.setPointerCapture(e.pointerId);
+      splitterLeft.classList.add("active");
+      document.body.classList.add("resizing-row");
+      let currentRatio = initRatio;
+
+      const onMove = (ev) => {
+        const rect = sourcePane.getBoundingClientRect();
+        const rawPct =
+          ((rect.bottom - ev.clientY) / Math.max(1, rect.height)) * 100;
+        currentRatio = clamp(
+          Math.round(rawPct),
+          MIN_EPISODE_RATIO,
+          MAX_EPISODE_RATIO
+        );
+        sourcePane.style.setProperty("--ep-ratio", `${currentRatio}%`);
+      };
+      const onEnd = () => {
+        splitterLeft.classList.remove("active");
+        document.body.classList.remove("resizing-row");
+        splitterLeft.removeEventListener("pointermove", onMove);
+        splitterLeft.removeEventListener("pointerup", onEnd);
+        splitterLeft.removeEventListener("pointercancel", onEnd);
+        writePref("episodeRatio", currentRatio);
+      };
+      splitterLeft.addEventListener("pointermove", onMove);
+      splitterLeft.addEventListener("pointerup", onEnd);
+      splitterLeft.addEventListener("pointercancel", onEnd);
+    });
+
+    splitterLeft.addEventListener("dblclick", () => {
+      sourcePane.style.setProperty("--ep-ratio", `${DEFAULT_EPISODE_RATIO}%`);
+      writePref("episodeRatio", DEFAULT_EPISODE_RATIO);
+    });
+  }
+
+  // 3) Per-section vertical resize handles (video, audio, sub)
+  document.querySelectorAll(".section-resizer").forEach((resizer) => {
+    const secKey = resizer.dataset.section;
+    const sectionEl = resizer.closest(".track-section");
+    const wrapEl = sectionEl?.querySelector(".section-table-wrap");
+    if (!secKey || !wrapEl) return;
+
+    const savedH = Number(readPref(`secHeight.${secKey}`, ""));
+    if (Number.isFinite(savedH) && savedH >= MIN_SECTION_HEIGHT) {
+      const clamped = clamp(Math.round(savedH), MIN_SECTION_HEIGHT, MAX_SECTION_HEIGHT);
+      wrapEl.style.maxHeight = `${clamped}px`;
+      wrapEl.classList.add("custom-height");
+    }
+
+    resizer.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      resizer.setPointerCapture(e.pointerId);
+      resizer.classList.add("active");
+      document.body.classList.add("resizing-row");
+      const startY = e.clientY;
+      const startH = wrapEl.getBoundingClientRect().height;
+      let nextH = Math.round(startH);
+
+      const onMove = (ev) => {
+        nextH = clamp(
+          Math.round(startH + (ev.clientY - startY)),
+          MIN_SECTION_HEIGHT,
+          MAX_SECTION_HEIGHT
+        );
+        wrapEl.style.maxHeight = `${nextH}px`;
+        wrapEl.classList.add("custom-height");
+      };
+      const onEnd = () => {
+        resizer.classList.remove("active");
+        document.body.classList.remove("resizing-row");
+        resizer.removeEventListener("pointermove", onMove);
+        resizer.removeEventListener("pointerup", onEnd);
+        resizer.removeEventListener("pointercancel", onEnd);
+        writePref(`secHeight.${secKey}`, nextH);
+      };
+      resizer.addEventListener("pointermove", onMove);
+      resizer.addEventListener("pointerup", onEnd);
+      resizer.addEventListener("pointercancel", onEnd);
+    });
+
+    resizer.addEventListener("dblclick", () => {
+      wrapEl.style.maxHeight = "";
+      wrapEl.classList.remove("custom-height");
+      removePref(`secHeight.${secKey}`);
+    });
   });
 }
 
@@ -227,86 +485,6 @@ function renderToolbarControls() {
   const prioKey = state.data?.settings?.default_priority_key || "双语优先";
   populatePrioritySelect($("select-priority"), prioKey);
   $("btn-start-mux").disabled = !(state.data?.videos?.length > 0);
-}
-
-function renderContextStrip() {
-  const strip = $("context-strip");
-  const vid = state.selectedVideoId;
-  const plan = vid ? state.data?.plans_by_video?.[vid] : null;
-  if (!plan) {
-    strip.classList.add("hidden");
-    return;
-  }
-  strip.classList.remove("hidden");
-
-  const allVideos = state.data?.videos || [];
-  const isBdmv = plan.source_type === "bdmv";
-  const projName = isBdmv
-    ? plan.project_name || plan.display_title || plan.output_filename
-    : allVideos.length > 1
-    ? (state.data?.groups || []).find((g) => g.group_key === state.selectedGroupKey)
-        ?.group_name || plan.project_name || plan.video_filename
-    : plan.project_name || plan.video_filename;
-
-  $("sum-project-name").textContent = projName;
-  $("sum-project-badge").textContent = isBdmv
-    ? "BDMV"
-    : allVideos.length > 1
-    ? "剧集"
-    : "视频";
-
-  const specParts = [];
-  if (plan.resolution) specParts.push(plan.resolution);
-  if (plan.video_codec) specParts.push(plan.video_codec);
-  if (plan.hdr_type) specParts.push(plan.hdr_type);
-  const durStr = formatDuration(plan.duration_seconds);
-  if (durStr) specParts.push(durStr);
-  const sizeStr = formatBytes(plan.size_bytes);
-  if (sizeStr) specParts.push(sizeStr);
-  $("sum-video-spec").textContent = specParts.length ? specParts.join(" · ") : "-";
-
-  const listLabel = $("sum-list-label");
-  const listBody = $("sum-list-body");
-  listBody.innerHTML = "";
-  const playlists = plan.playlists || [];
-  if (isBdmv && playlists.length > 0) {
-    listLabel.textContent = "播放列表";
-    const sel = document.createElement("select");
-    sel.id = "select-bdmv-playlist";
-    sel.className = "select summary-select";
-    for (const pl of playlists) {
-      const opt = document.createElement("option");
-      opt.value = pl.playlist_name;
-      const parts = [pl.playlist_name];
-      const d = formatDuration(pl.duration_seconds);
-      if (d) parts.push(d);
-      const sz = formatBytes(pl.size_bytes);
-      if (sz) parts.push(sz);
-      if (pl.chapter_count > 0) parts.push(`${pl.chapter_count}章`);
-      opt.textContent = parts.join(" · ");
-      if (pl.playlist_name === plan.playlist_name) {
-        opt.selected = true;
-      }
-      sel.appendChild(opt);
-    }
-    sel.addEventListener("change", async () => {
-      try {
-        const res = await api("/api/episode/override", "POST", {
-          video_id: vid,
-          playlist_name: sel.value,
-        });
-        applyState(res.data);
-      } catch (err) {
-        showToast(err.message);
-      }
-    });
-    listBody.appendChild(sel);
-  } else {
-    listLabel.textContent = "剧集";
-    listBody.textContent = `共 ${allVideos.length || 1} 集`;
-  }
-
-  $("sum-output-path").textContent = plan.output_path || "-";
 }
 
 function renderPending() {
@@ -459,9 +637,11 @@ function renderGroups() {
 
   if (allVideos.length <= 1) {
     epSection.classList.add("hidden");
+    syncLeftSplitterVisibility();
     return;
   }
   epSection.classList.remove("hidden");
+  syncLeftSplitterVisibility();
   $("episode-count-badge").textContent = String(allVideos.length);
 
   const plansByVideo = state.data?.plans_by_video || {};
@@ -478,7 +658,6 @@ function renderGroups() {
         if (group.videos.length) {
           state.selectedVideoId = group.videos[0].id;
         }
-        renderContextStrip();
         renderGroups();
         renderInspector();
       });
@@ -509,7 +688,6 @@ function renderGroups() {
       item.addEventListener("click", () => {
         state.selectedGroupKey = group.group_key;
         state.selectedVideoId = v.id;
-        renderContextStrip();
         renderGroups();
         renderInspector();
       });
@@ -556,13 +734,151 @@ function renderGroups() {
   }
 }
 
-function buildOrderButtons(vid, allTracks, typeTracks, idxInType) {
+function clearDropIndicators(tbody) {
+  tbody.querySelectorAll("tr.drop-before, tr.drop-after").forEach((r) => {
+    r.classList.remove("drop-before", "drop-after");
+  });
+}
+
+function computeTargetIndex(fromIdx, hoverIdx, placeAfter, count) {
+  const insertAt = placeAfter ? hoverIdx + 1 : hoverIdx;
+  const adjusted = fromIdx < insertAt ? insertAt - 1 : insertAt;
+  return clamp(adjusted, 0, Math.max(0, count - 1));
+}
+
+function attachRowDragHandlers(tr, handle, tbody, vid, allTracks, typeTracks, idxInType) {
+  tr.dataset.trackIndex = String(idxInType);
+
+  if (typeTracks.length <= 1) {
+    handle.style.opacity = "0.35";
+    handle.style.cursor = "default";
+    return;
+  }
+
+  // Pointer-capture drag reorder on ⋮⋮ handle (smooth across desktop browsers & WebView)
+  handle.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    handle.setPointerCapture(e.pointerId);
+    state.reorderingTrack = true;
+    tr.classList.add("row-dragging");
+    document.body.classList.add("reordering-track");
+
+    let targetIdx = idxInType;
+
+    const onMove = (ev) => {
+      clearDropIndicators(tbody);
+      const rows = Array.from(tbody.querySelectorAll("tr[data-track-index]"));
+      let matchedRow = null;
+      let placeAfter = false;
+      for (const row of rows) {
+        const rect = row.getBoundingClientRect();
+        if (ev.clientY <= rect.top + rect.height / 2) {
+          matchedRow = row;
+          placeAfter = false;
+          break;
+        }
+        matchedRow = row;
+        placeAfter = true;
+      }
+      if (!matchedRow) return;
+      const hoverIdx = Number(matchedRow.dataset.trackIndex);
+      if (!Number.isFinite(hoverIdx)) return;
+      const nextIdx = computeTargetIndex(
+        idxInType,
+        hoverIdx,
+        placeAfter,
+        typeTracks.length
+      );
+      targetIdx = nextIdx;
+      if (nextIdx !== idxInType) {
+        matchedRow.classList.add(placeAfter ? "drop-after" : "drop-before");
+      }
+    };
+
+    const onEnd = () => {
+      state.reorderingTrack = false;
+      tr.classList.remove("row-dragging");
+      document.body.classList.remove("reordering-track");
+      clearDropIndicators(tbody);
+      handle.removeEventListener("pointermove", onMove);
+      handle.removeEventListener("pointerup", onEnd);
+      handle.removeEventListener("pointercancel", onEnd);
+      if (targetIdx !== idxInType) {
+        reorderTrackWithinType(vid, allTracks, typeTracks, idxInType, targetIdx);
+      }
+    };
+
+    handle.addEventListener("pointermove", onMove);
+    handle.addEventListener("pointerup", onEnd);
+    handle.addEventListener("pointercancel", onEnd);
+  });
+
+  // HTML5 drag-and-drop fallback support
+  tr.addEventListener("dragstart", (e) => {
+    if (e.target.closest("input, select, button")) {
+      e.preventDefault();
+      return;
+    }
+    state.reorderingTrack = true;
+    tr.classList.add("row-dragging");
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/plain", String(idxInType));
+    }
+  });
+
+  tr.addEventListener("dragover", (e) => {
+    if (!state.reorderingTrack) return;
+    e.preventDefault();
+    e.stopPropagation();
+    clearDropIndicators(tbody);
+    const rect = tr.getBoundingClientRect();
+    const placeAfter = e.clientY > rect.top + rect.height / 2;
+    tr.classList.add(placeAfter ? "drop-after" : "drop-before");
+  });
+
+  tr.addEventListener("drop", (e) => {
+    if (!state.reorderingTrack) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const fromRaw = Number(e.dataTransfer?.getData("text/plain"));
+    const rect = tr.getBoundingClientRect();
+    const placeAfter = e.clientY > rect.top + rect.height / 2;
+    clearDropIndicators(tbody);
+    state.reorderingTrack = false;
+    if (!Number.isFinite(fromRaw)) return;
+    const toIdx = computeTargetIndex(
+      fromRaw,
+      idxInType,
+      placeAfter,
+      typeTracks.length
+    );
+    if (toIdx !== fromRaw) {
+      reorderTrackWithinType(vid, allTracks, typeTracks, fromRaw, toIdx);
+    }
+  });
+
+  tr.addEventListener("dragend", () => {
+    state.reorderingTrack = false;
+    tr.classList.remove("row-dragging");
+    clearDropIndicators(tbody);
+  });
+}
+
+function buildOrderControls(vid, allTracks, typeTracks, idxInType, tr, tbody) {
   const orderBox = document.createElement("div");
-  orderBox.className = "order-btns";
+  orderBox.className = "order-controls";
+
+  const grip = document.createElement("span");
+  grip.className = "drag-handle";
+  grip.textContent = "⋮⋮";
+  orderBox.appendChild(grip);
 
   const btnUp = document.createElement("button");
   btnUp.type = "button";
-  btnUp.className = "btn small";
+  btnUp.className = "btn small order-btn";
   btnUp.textContent = "↑";
   btnUp.disabled = idxInType === 0;
   btnUp.addEventListener("click", () =>
@@ -572,7 +888,7 @@ function buildOrderButtons(vid, allTracks, typeTracks, idxInType) {
 
   const btnDown = document.createElement("button");
   btnDown.type = "button";
-  btnDown.className = "btn small";
+  btnDown.className = "btn small order-btn";
   btnDown.textContent = "↓";
   btnDown.disabled = idxInType === typeTracks.length - 1;
   btnDown.addEventListener("click", () =>
@@ -580,12 +896,13 @@ function buildOrderButtons(vid, allTracks, typeTracks, idxInType) {
   );
   orderBox.appendChild(btnDown);
 
+  attachRowDragHandlers(tr, grip, tbody, vid, allTracks, typeTracks, idxInType);
   return orderBox;
 }
 
 function buildLangSelect(vid, track, languages) {
   const selLang = document.createElement("select");
-  selLang.className = "select";
+  selLang.className = "select lang-select";
   for (const label of languages) {
     const opt = document.createElement("option");
     opt.value = label;
@@ -613,6 +930,27 @@ function buildTrackNameInput(vid, track) {
   return inpName;
 }
 
+function buildDefaultCheckbox(vid, track) {
+  const chkDef = document.createElement("input");
+  chkDef.type = "checkbox";
+  chkDef.checked = Boolean(track.is_default);
+  chkDef.disabled = !track.enabled;
+  chkDef.addEventListener("change", () =>
+    patchTrack(vid, track.track_key, { is_default: chkDef.checked })
+  );
+  return chkDef;
+}
+
+function buildMutedDashCell() {
+  const td = document.createElement("td");
+  td.className = "cell-center";
+  const dash = document.createElement("span");
+  dash.className = "cell-muted";
+  dash.textContent = "—";
+  td.appendChild(dash);
+  return td;
+}
+
 function renderEmptyRow(tbody, colSpan, text) {
   const tr = document.createElement("tr");
   const td = document.createElement("td");
@@ -636,11 +974,37 @@ function renderInspector() {
   empty.classList.add("hidden");
   body.classList.remove("hidden");
 
-  const titleText =
-    plan.source_type === "bdmv"
-      ? plan.project_name || plan.display_title || plan.output_filename
-      : plan.display_title || plan.video_filename;
+  const allVideos = state.data?.videos || [];
+  const isBdmv = plan.source_type === "bdmv";
+  const titleText = isBdmv
+    ? plan.project_name || plan.display_title || plan.output_filename
+    : plan.display_title || plan.video_filename;
   $("ep-source-name").textContent = titleText;
+  $("ep-source-name").title = titleText;
+
+  $("ep-type-badge").textContent = isBdmv
+    ? "BDMV"
+    : allVideos.length > 1
+    ? "剧集"
+    : "视频";
+
+  const specParts = [];
+  if (plan.resolution) specParts.push(plan.resolution);
+  if (plan.video_codec) specParts.push(plan.video_codec);
+  if (plan.hdr_type) specParts.push(plan.hdr_type);
+  const durStr = formatDuration(plan.duration_seconds);
+  if (durStr) specParts.push(durStr);
+  const sizeStr = formatBytes(plan.size_bytes);
+  if (sizeStr) specParts.push(sizeStr);
+  const specPill = $("ep-spec-pill");
+  if (specParts.length) {
+    specPill.textContent = specParts.join(" · ");
+    specPill.classList.remove("hidden");
+  } else {
+    specPill.textContent = "";
+    specPill.classList.add("hidden");
+  }
+
   $("ep-conflict-badge").classList.toggle("hidden", !plan.duplicate_conflict);
 
   const currentGroup = (state.data?.groups || []).find(
@@ -649,16 +1013,53 @@ function renderInspector() {
   const isMultiEp = (currentGroup?.videos?.length || 0) > 1;
   $("btn-group-sync").classList.toggle("hidden", !isMultiEp);
 
+  // Inline BDMV playlist selector
+  const plWrap = $("bdmv-playlist-wrap");
+  const plSelect = $("select-bdmv-playlist");
+  const playlists = plan.playlists || [];
+  plSelect.innerHTML = "";
+  if (isBdmv && playlists.length > 0) {
+    plWrap.classList.remove("hidden");
+    for (const pl of playlists) {
+      const opt = document.createElement("option");
+      opt.value = pl.playlist_name;
+      const parts = [pl.playlist_name];
+      const d = formatDuration(pl.duration_seconds);
+      if (d) parts.push(d);
+      const sz = formatBytes(pl.size_bytes);
+      if (sz) parts.push(sz);
+      if (pl.chapter_count > 0) parts.push(`${pl.chapter_count}章`);
+      opt.textContent = parts.join(" · ");
+      if (pl.playlist_name === plan.playlist_name) {
+        opt.selected = true;
+      }
+      plSelect.appendChild(opt);
+    }
+  } else {
+    plWrap.classList.add("hidden");
+  }
+
   const ov = state.data?.overrides_by_video?.[vid] || {};
   const settings = state.data?.settings || {};
   $("input-ep-output-name").value = ov.output_name ?? plan.output_filename;
+
+  const outDir = plan.output_dir || settings.output_dir || "";
+  const outHint = $("ep-output-dir-hint");
+  if (outDir) {
+    outHint.textContent = outDir;
+    outHint.title = plan.output_path || outDir;
+    outHint.classList.remove("hidden");
+  } else {
+    outHint.textContent = "";
+    outHint.classList.add("hidden");
+  }
+
   $("chk-keep-audio").checked =
     ov.keep_original_audio ?? settings.keep_original_audio ?? true;
   $("chk-keep-subs").checked =
-    ov.keep_original_subs ?? settings.keep_original_subs ?? false;
+    ov.keep_original_subs ?? settings.keep_original_subs ?? true;
   $("chk-attach-fonts").checked =
-    ov.attach_fonts ?? settings.attach_fonts ?? true;
-  $("chk-drop-compat").checked = Boolean(settings.drop_compat_audio ?? true);
+    ov.attach_fonts ?? settings.attach_fonts ?? false;
 
   const languages = state.data?.language_labels || [];
   const allTracks = plan.tracks || [];
@@ -670,17 +1071,19 @@ function renderInspector() {
   $("count-audio-tracks").textContent = String(audioTracks.length);
   $("count-sub-tracks").textContent = String(subTracks.length);
 
-  // 1. 视频轨道
+  // 1. 视频轨道 (8 aligned columns)
   const vTbody = $("video-tracks-tbody");
   vTbody.innerHTML = "";
   if (!videoTracks.length) {
-    renderEmptyRow(vTbody, 5, "暂无视频轨");
+    renderEmptyRow(vTbody, 8, "暂无视频轨");
   } else {
     for (const track of videoTracks) {
       const tr = document.createElement("tr");
       if (!track.enabled) tr.classList.add("disabled-row");
 
+      // Col 1: 保留
       const tdKeep = document.createElement("td");
+      tdKeep.className = "cell-center";
       const chkKeep = document.createElement("input");
       chkKeep.type = "checkbox";
       chkKeep.checked = Boolean(track.enabled);
@@ -691,6 +1094,15 @@ function renderInspector() {
       tdKeep.appendChild(chkKeep);
       tr.appendChild(tdKeep);
 
+      // Col 2: 顺序 (—)
+      const tdOrder = document.createElement("td");
+      const orderDash = document.createElement("span");
+      orderDash.className = "cell-muted";
+      orderDash.textContent = "—";
+      tdOrder.appendChild(orderDash);
+      tr.appendChild(tdOrder);
+
+      // Col 3: 规格
       const tdSpec = document.createElement("td");
       const specItems = [];
       if (plan.resolution) specItems.push(plan.resolution);
@@ -699,38 +1111,66 @@ function renderInspector() {
       if (plan.hdr_type) specItems.push(plan.hdr_type);
       const specBadge = document.createElement("span");
       specBadge.className = "badge codec-badge";
-      specBadge.textContent = specItems.length ? specItems.join(" · ") : "视频";
+      const specLabel = specItems.length ? specItems.join(" · ") : "视频";
+      specBadge.textContent = specLabel;
+      specBadge.title = specLabel;
       tdSpec.appendChild(specBadge);
       tr.appendChild(tdSpec);
 
+      // Col 4: 时长 (duration · size)
       const tdDur = document.createElement("td");
-      tdDur.textContent = formatDuration(plan.duration_seconds) || "-";
+      tdDur.className = "cell-duration";
+      const durSizeParts = [
+        formatDuration(plan.duration_seconds),
+        formatBytes(plan.size_bytes),
+      ].filter(Boolean);
+      const durSizeText = durSizeParts.length ? durSizeParts.join(" · ") : "-";
+      tdDur.textContent = durSizeText;
+      tdDur.title = durSizeText;
       tr.appendChild(tdDur);
 
-      const tdSize = document.createElement("td");
-      tdSize.textContent = formatBytes(plan.size_bytes) || "-";
-      tr.appendChild(tdSize);
-
+      // Col 5: 轨道名
       const tdName = document.createElement("td");
       tdName.appendChild(buildTrackNameInput(vid, track));
       tr.appendChild(tdName);
+
+      // Col 6: 默认
+      const tdDef = document.createElement("td");
+      tdDef.className = "cell-center";
+      tdDef.appendChild(buildDefaultCheckbox(vid, track));
+      tr.appendChild(tdDef);
+
+      // Col 7: 强制 (—)
+      tr.appendChild(buildMutedDashCell());
+
+      // Col 8: 状态
+      const tdStatus = document.createElement("td");
+      if (track.disabled_reason) {
+        const sp = document.createElement("span");
+        sp.className = "badge warn";
+        sp.textContent = track.disabled_reason;
+        tdStatus.appendChild(sp);
+      }
+      tr.appendChild(tdStatus);
 
       vTbody.appendChild(tr);
     }
   }
 
-  // 2. 音频轨道
+  // 2. 音频轨道 (8 aligned columns)
   const aTbody = $("audio-tracks-tbody");
   aTbody.innerHTML = "";
   if (!audioTracks.length) {
-    renderEmptyRow(aTbody, 7, "暂无音轨");
+    renderEmptyRow(aTbody, 8, "暂无音轨");
   } else {
     for (let idx = 0; idx < audioTracks.length; idx += 1) {
       const track = audioTracks[idx];
       const tr = document.createElement("tr");
       if (!track.enabled) tr.classList.add("disabled-row");
 
+      // Col 1: 保留
       const tdKeep = document.createElement("td");
+      tdKeep.className = "cell-center";
       const chkKeep = document.createElement("input");
       chkKeep.type = "checkbox";
       chkKeep.checked = Boolean(track.enabled);
@@ -741,36 +1181,43 @@ function renderInspector() {
       tdKeep.appendChild(chkKeep);
       tr.appendChild(tdKeep);
 
+      // Col 2: 顺序
       const tdOrder = document.createElement("td");
-      tdOrder.appendChild(buildOrderButtons(vid, allTracks, audioTracks, idx));
+      tdOrder.appendChild(
+        buildOrderControls(vid, allTracks, audioTracks, idx, tr, aTbody)
+      );
       tr.appendChild(tdOrder);
 
+      // Col 3: 编码
       const tdCodec = document.createElement("td");
       const cb = document.createElement("span");
       cb.className = "badge codec-badge";
-      cb.textContent = track.codec_label || "音频";
+      const codecText = track.codec_label || "音频";
+      cb.textContent = codecText;
+      cb.title = codecText;
       tdCodec.appendChild(cb);
       tr.appendChild(tdCodec);
 
+      // Col 4: 语言
       const tdLang = document.createElement("td");
       tdLang.appendChild(buildLangSelect(vid, track, languages));
       tr.appendChild(tdLang);
 
+      // Col 5: 轨道名
       const tdName = document.createElement("td");
       tdName.appendChild(buildTrackNameInput(vid, track));
       tr.appendChild(tdName);
 
+      // Col 6: 默认
       const tdDef = document.createElement("td");
-      const chkDef = document.createElement("input");
-      chkDef.type = "checkbox";
-      chkDef.checked = Boolean(track.is_default);
-      chkDef.disabled = !track.enabled;
-      chkDef.addEventListener("change", () =>
-        patchTrack(vid, track.track_key, { is_default: chkDef.checked })
-      );
-      tdDef.appendChild(chkDef);
+      tdDef.className = "cell-center";
+      tdDef.appendChild(buildDefaultCheckbox(vid, track));
       tr.appendChild(tdDef);
 
+      // Col 7: 强制 (—)
+      tr.appendChild(buildMutedDashCell());
+
+      // Col 8: 状态
       const tdStatus = document.createElement("td");
       if (track.disabled_reason) {
         const sp = document.createElement("span");
@@ -784,7 +1231,7 @@ function renderInspector() {
     }
   }
 
-  // 3. 字幕轨道
+  // 3. 字幕轨道 (8 aligned columns)
   const sTbody = $("sub-tracks-tbody");
   sTbody.innerHTML = "";
   if (!subTracks.length) {
@@ -795,7 +1242,9 @@ function renderInspector() {
       const tr = document.createElement("tr");
       if (!track.enabled) tr.classList.add("disabled-row");
 
+      // Col 1: 保留
       const tdKeep = document.createElement("td");
+      tdKeep.className = "cell-center";
       const chkKeep = document.createElement("input");
       chkKeep.type = "checkbox";
       chkKeep.checked = Boolean(track.enabled);
@@ -806,10 +1255,14 @@ function renderInspector() {
       tdKeep.appendChild(chkKeep);
       tr.appendChild(tdKeep);
 
+      // Col 2: 顺序
       const tdOrder = document.createElement("td");
-      tdOrder.appendChild(buildOrderButtons(vid, allTracks, subTracks, idx));
+      tdOrder.appendChild(
+        buildOrderControls(vid, allTracks, subTracks, idx, tr, sTbody)
+      );
       tr.appendChild(tdOrder);
 
+      // Col 3: 来源
       const tdSrc = document.createElement("td");
       const srcWrap = document.createElement("div");
       srcWrap.className = "src-cell";
@@ -839,26 +1292,25 @@ function renderInspector() {
       tdSrc.appendChild(srcWrap);
       tr.appendChild(tdSrc);
 
+      // Col 4: 语言
       const tdLang = document.createElement("td");
       tdLang.appendChild(buildLangSelect(vid, track, languages));
       tr.appendChild(tdLang);
 
+      // Col 5: 轨道名
       const tdName = document.createElement("td");
       tdName.appendChild(buildTrackNameInput(vid, track));
       tr.appendChild(tdName);
 
+      // Col 6: 默认
       const tdDef = document.createElement("td");
-      const chkDef = document.createElement("input");
-      chkDef.type = "checkbox";
-      chkDef.checked = Boolean(track.is_default);
-      chkDef.disabled = !track.enabled;
-      chkDef.addEventListener("change", () =>
-        patchTrack(vid, track.track_key, { is_default: chkDef.checked })
-      );
-      tdDef.appendChild(chkDef);
+      tdDef.className = "cell-center";
+      tdDef.appendChild(buildDefaultCheckbox(vid, track));
       tr.appendChild(tdDef);
 
+      // Col 7: 强制
       const tdForced = document.createElement("td");
+      tdForced.className = "cell-center";
       const chkForced = document.createElement("input");
       chkForced.type = "checkbox";
       chkForced.checked = Boolean(track.is_forced);
@@ -869,6 +1321,7 @@ function renderInspector() {
       tdForced.appendChild(chkForced);
       tr.appendChild(tdForced);
 
+      // Col 8: 状态
       const tdStatus = document.createElement("td");
       if (track.disabled_reason) {
         const sp = document.createElement("span");
@@ -922,17 +1375,24 @@ async function patchTrack(videoId, trackKey, fields) {
   }
 }
 
-async function moveTrackWithinType(videoId, allTracks, typeTracks, idxInType, delta) {
-  const targetInType = idxInType + delta;
-  if (targetInType < 0 || targetInType >= typeTracks.length) return;
-  const keyA = typeTracks[idxInType].track_key;
-  const keyB = typeTracks[targetInType].track_key;
-  const order = allTracks.map((t) => t.track_key);
-  const posA = order.indexOf(keyA);
-  const posB = order.indexOf(keyB);
-  if (posA < 0 || posB < 0) return;
-  order[posA] = keyB;
-  order[posB] = keyA;
+async function reorderTrackWithinType(videoId, allTracks, typeTracks, fromIdx, toIdx) {
+  if (
+    fromIdx === toIdx ||
+    fromIdx < 0 ||
+    toIdx < 0 ||
+    fromIdx >= typeTracks.length ||
+    toIdx >= typeTracks.length
+  ) {
+    return;
+  }
+  const reordered = [...typeTracks];
+  const [moved] = reordered.splice(fromIdx, 1);
+  reordered.splice(toIdx, 0, moved);
+  const targetType = typeTracks[0].track_type;
+  let ptr = 0;
+  const order = allTracks.map((t) =>
+    t.track_type === targetType ? reordered[ptr++].track_key : t.track_key
+  );
   try {
     const res = await api("/api/episode/override", "POST", {
       video_id: videoId,
@@ -942,6 +1402,12 @@ async function moveTrackWithinType(videoId, allTracks, typeTracks, idxInType, de
   } catch (err) {
     showToast(err.message);
   }
+}
+
+async function moveTrackWithinType(videoId, allTracks, typeTracks, idxInType, delta) {
+  const targetInType = idxInType + delta;
+  if (targetInType < 0 || targetInType >= typeTracks.length) return;
+  await reorderTrackWithinType(videoId, allTracks, typeTracks, idxInType, targetInType);
 }
 
 function formatJobStatus(job) {
@@ -1086,9 +1552,8 @@ function renderSettings() {
   $("set-concurrency").value = String(s.concurrency || 1);
   $("set-duplicate").value = s.duplicate_policy || "rename";
   $("set-keep-audio").checked = Boolean(s.keep_original_audio ?? true);
-  $("set-keep-subs").checked = Boolean(s.keep_original_subs ?? false);
-  $("set-attach-fonts").checked = Boolean(s.attach_fonts ?? true);
-  $("set-drop-compat").checked = Boolean(s.drop_compat_audio ?? true);
+  $("set-keep-subs").checked = Boolean(s.keep_original_subs ?? true);
+  $("set-attach-fonts").checked = Boolean(s.attach_fonts ?? false);
 
   $("set-mkvmerge-path").value = s.mkvmerge_path || tools.mkvmerge_path || "";
   $("set-password").value = "";
@@ -1129,7 +1594,6 @@ function applyState(nextData) {
   renderTopbar();
   renderAuthModal(nextData?.auth);
   renderToolbarControls();
-  renderContextStrip();
   renderPending();
   renderMediaSources();
   renderGroups();
@@ -1482,6 +1946,19 @@ function bindEvents() {
     $("preview-modal").classList.add("hidden")
   );
 
+  $("select-bdmv-playlist").addEventListener("change", async (e) => {
+    if (!state.selectedVideoId) return;
+    try {
+      const res = await api("/api/episode/override", "POST", {
+        video_id: state.selectedVideoId,
+        playlist_name: e.target.value,
+      });
+      applyState(res.data);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
   $("input-ep-output-name").addEventListener("change", async (e) => {
     if (!state.selectedVideoId) return;
     try {
@@ -1513,17 +1990,6 @@ function bindEvents() {
       }
     });
   }
-
-  $("chk-drop-compat").addEventListener("change", async (e) => {
-    try {
-      const res = await api("/api/settings", "POST", {
-        drop_compat_audio: e.target.checked,
-      });
-      applyState(res.data);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
 
   $("btn-ep-bdinfo").addEventListener("click", () => {
     if (!state.selectedVideoId) return;
@@ -1858,7 +2324,6 @@ function bindEvents() {
         keep_original_audio: $("set-keep-audio").checked,
         keep_original_subs: $("set-keep-subs").checked,
         attach_fonts: $("set-attach-fonts").checked,
-        drop_compat_audio: $("set-drop-compat").checked,
         input_dir: $("set-input-dir").value.trim(),
         output_dir: $("set-output-dir").value.trim(),
       };
@@ -1880,7 +2345,12 @@ function bindEvents() {
   });
 
   const workbench = $("tab-workbench");
+  const isExternalFileDrag = (e) =>
+    !state.reorderingTrack &&
+    Array.from(e.dataTransfer?.types || []).includes("Files");
+
   document.addEventListener("dragover", (e) => {
+    if (!isExternalFileDrag(e)) return;
     e.preventDefault();
     workbench.classList.add("drag-active");
   });
@@ -1890,6 +2360,7 @@ function bindEvents() {
     }
   });
   document.addEventListener("drop", async (e) => {
+    if (state.reorderingTrack) return;
     e.preventDefault();
     workbench.classList.remove("drag-active");
     const files = Array.from(e.dataTransfer?.files || []);
@@ -1930,6 +2401,7 @@ async function initApp() {
 window.__mkvHubRefresh = () => initApp().catch(() => {});
 
 document.addEventListener("DOMContentLoaded", () => {
+  initLayoutAndSplitters();
   bindEvents();
   initApp().catch((err) => showToast(err.message));
 });

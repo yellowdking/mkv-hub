@@ -156,6 +156,11 @@ class DockerAssetsTest(unittest.TestCase):
             "makemkv_key_source",
             "makemkv_key_masked",
             "双语优先",
+            "原样保留",
+            "keep_original_subs",
+            "attach_fonts",
+            "西班牙语",
+            "index.bdmv",
             "input_dir",
             "output_dir",
             "/config/nocore.mmcp.xml",
@@ -239,10 +244,14 @@ class DockerAssetsTest(unittest.TestCase):
             "APP_PASSWORD",
             "MAKEMKV_KEY",
             "双语优先",
+            "保留原字幕",
+            "挂载字体",
             "BDInfo",
             "MakeMKV",
         ):
             self.assertIn(token, text)
+        for forbidden in ("简日", "简英", "繁日", "繁英", "过滤兼容音轨"):
+            self.assertNotIn(forbidden, text)
 
 
 if __name__ == "__main__":
