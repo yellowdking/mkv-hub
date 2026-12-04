@@ -60,6 +60,8 @@ REQUIRED_CORE_LABELS: tuple[str, ...] = (
     "过滤兼容音轨",
     "输入目录",
     "MakeMKV 密钥",
+    "解锁/应用",
+    "更新免费码",
 )
 
 

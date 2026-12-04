@@ -27,7 +27,7 @@ from mkv_hub.contracts import (
 
 class ContractsSmokeTest(unittest.TestCase):
     def test_version_and_language_mappings_complete(self) -> None:
-        self.assertEqual(__version__, "0.3.0")
+        self.assertEqual(__version__, "0.3.1")
         self.assertEqual(
             LANGUAGE_LABELS,
             ("双语", "简英", "繁英", "简日", "繁日", "简体", "繁体", "英语", "日语", "韩语", "特效", "未知"),

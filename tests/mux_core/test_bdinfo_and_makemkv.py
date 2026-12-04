@@ -9,11 +9,20 @@ from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 from mkv_hub.mux_core import (
+    BUILTIN_ENCRYPTED_MAKEMKV_KEY,
     MAKEMKV_BETA_KEY_URL,
+    classify_makemkv_key,
+    encrypt_passcode_secret,
     ensure_makemkv_defaults,
+    is_direct_makemkv_key,
+    mask_makemkv_key,
     parse_bdinfo,
+    read_makemkv_key,
     refresh_makemkv_beta_key,
+    resolve_makemkv_key_input,
     set_makemkv_key,
+    unlock_builtin_makemkv_key,
+    unlock_passcode_secret,
 )
 
 
@@ -136,6 +145,82 @@ Presentation Graphics           English         32.00 kbps
             self.assertEqual(mock_open.call_args.args[0].full_url, MAKEMKV_BETA_KEY_URL)
             self.assertEqual(mock_open.call_args.kwargs["timeout"], 5.0)
             self.assertIn(f'app_Key = "{key}"', settings_path.read_text(encoding="utf-8"))
+
+    def test_passcode_encryption_roundtrip_and_tamper_rejection(self) -> None:
+        plaintext = "M-SyntheticPermanentKey_0123456789abcdef_multi_block_payload_extra"
+        token = encrypt_passcode_secret(
+            plaintext,
+            "sample-passcode",
+            salt=b"\x01" * 16,
+            nonce=b"\x02" * 16,
+            rounds=2000,
+        )
+        self.assertTrue(token.startswith("v1$2000$"))
+        self.assertEqual(unlock_passcode_secret("sample-passcode", token), plaintext)
+        self.assertIsNone(unlock_passcode_secret("wrong-passcode", token))
+
+        parts = token.split("$")
+        tampered_ct = bytearray.fromhex(parts[4])
+        tampered_ct[0] ^= 0xFF
+        tampered_token = "$".join([parts[0], parts[1], parts[2], parts[3], tampered_ct.hex(), parts[5]])
+        self.assertIsNone(unlock_passcode_secret("sample-passcode", tampered_token))
+
+        self.assertIsNone(unlock_passcode_secret("sample-passcode", "v2$2000$aa$bb$cc$dd"))
+        self.assertIsNone(unlock_passcode_secret("sample-passcode", f"v1$500${parts[2]}${parts[3]}${parts[4]}${parts[5]}"))
+        self.assertIsNone(unlock_passcode_secret("sample-passcode", "v1$2000$not-hex$bb$cc$dd"))
+
+        self.assertTrue(BUILTIN_ENCRYPTED_MAKEMKV_KEY.startswith("v1$600000$"))
+        self.assertIsNone(unlock_builtin_makemkv_key(""))
+        self.assertIsNone(unlock_builtin_makemkv_key("   "))
+        self.assertIsNone(unlock_builtin_makemkv_key("wrong-pass"))
+
+    def test_classify_mask_read_and_resolve_makemkv_key(self) -> None:
+        self.assertEqual(classify_makemkv_key(""), "")
+        self.assertEqual(classify_makemkv_key("M-SyntheticPermanent_123456"), "permanent")
+        self.assertEqual(classify_makemkv_key("m-SyntheticLower_123456"), "permanent")
+        self.assertEqual(classify_makemkv_key("T-SyntheticBeta_123456"), "beta")
+        self.assertEqual(classify_makemkv_key("t-SyntheticBeta_123456"), "beta")
+        self.assertEqual(classify_makemkv_key("X-CustomFormat_123456"), "custom")
+
+        self.assertEqual(mask_makemkv_key(""), "")
+        self.assertEqual(mask_makemkv_key("short"), "****")
+        self.assertEqual(mask_makemkv_key("1234567890"), "****")
+        self.assertEqual(mask_makemkv_key("M-1234567890ABCD"), "M-12****ABCD")
+
+        self.assertTrue(is_direct_makemkv_key("M-SyntheticPermanent_1234567890"))
+        self.assertTrue(is_direct_makemkv_key("T-SyntheticBeta_1234567890@test"))
+        self.assertFalse(is_direct_makemkv_key("too-short"))
+        self.assertFalse(is_direct_makemkv_key("bad key with spaces 1234567890"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.conf"
+            self.assertEqual(read_makemkv_key(settings_path), "")
+            settings_path.write_text('app_DefaultProfileName = "NoCore"\n', encoding="utf-8")
+            self.assertEqual(read_makemkv_key(settings_path), "")
+            set_makemkv_key("T-SyntheticBeta_1234567890", settings_path)
+            self.assertEqual(read_makemkv_key(settings_path), "T-SyntheticBeta_1234567890")
+
+        with self.assertRaises(ValueError):
+            resolve_makemkv_key_input("   ")
+
+        with patch(
+            "mkv_hub.mux_core.makemkv.unlock_builtin_makemkv_key",
+            side_effect=lambda code: "M-UnlockedSynthetic_1234567890" if code == "magic-pass" else None,
+        ):
+            self.assertEqual(
+                resolve_makemkv_key_input("  magic-pass  "),
+                ("M-UnlockedSynthetic_1234567890", "permanent"),
+            )
+            self.assertEqual(
+                resolve_makemkv_key_input("  M-DirectSynthetic_1234567890  "),
+                ("M-DirectSynthetic_1234567890", "permanent"),
+            )
+            self.assertEqual(
+                resolve_makemkv_key_input("T-DirectBetaSynthetic_1234567890"),
+                ("T-DirectBetaSynthetic_1234567890", "beta"),
+            )
+            with self.assertRaises(ValueError):
+                resolve_makemkv_key_input("invalid-input")
 
 
 if __name__ == "__main__":
