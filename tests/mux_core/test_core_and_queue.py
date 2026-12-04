@@ -398,6 +398,106 @@ class MuxCorePlannerTest(unittest.TestCase):
             self.assertTrue(ep2_sc.is_default)
             self.assertEqual(ep2_sc.track_name, "第2集锁定名")
 
+    def test_v030_embedded_ranking_compat_drop_dup_sub_order_and_template(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            v = _video("v1", "Movie.mkv", tmp)
+            probe = MediaProbeResult(
+                path=v.path,
+                resolution="2160p",
+                video_codec="HEVC",
+                hdr_type="",
+                tracks=[
+                    EmbeddedTrack(0, "video", "HEVC", is_default=True),
+                    EmbeddedTrack(
+                        1,
+                        "audio",
+                        "TrueHD",
+                        "eng",
+                        "英语",
+                        is_default=True,
+                        channels=8,
+                        codec_label="TrueHD.7.1",
+                    ),
+                    EmbeddedTrack(
+                        2,
+                        "audio",
+                        "AC-3",
+                        "eng",
+                        "英语",
+                        channels=6,
+                        codec_label="DD.5.1",
+                        is_compat_core=True,
+                    ),
+                    EmbeddedTrack(3, "subtitle", "HDMV PGS", "eng", "英语", is_default=True),
+                    EmbeddedTrack(4, "subtitle", "HDMV PGS", "chi", "双语", is_default=False),
+                    EmbeddedTrack(
+                        5,
+                        "subtitle",
+                        "HDMV PGS",
+                        "chi",
+                        "双语",
+                        is_default=False,
+                        is_duplicate_sub=True,
+                    ),
+                ],
+            )
+            inv = ScanInventory(videos=[v])
+            core = MuxCore(FakeMuxBackend())
+            preset = MuxPreset(
+                id="p",
+                name="双语优先",
+                keep_original_subs=True,
+                drop_compat_audio=True,
+                filename_template="{title}.{resolution}.{vcodec}.{hdr}.{acodec}",
+            )
+            plan = core.build_episode_plan(v, probe, [], inv, preset)
+
+            # Template collapses duplicate dots when hdr is empty
+            self.assertEqual(plan.output_filename, "Anime.2160p.HEVC.TrueHD.7.1.mkv")
+
+            by_key = {t.track_key: t for t in plan.tracks}
+            self.assertEqual(by_key["emb:audio:1"].codec_label, "TrueHD.7.1")
+            self.assertTrue(by_key["emb:audio:1"].enabled)
+            self.assertFalse(by_key["emb:audio:2"].enabled)
+            self.assertFalse(by_key["emb:subtitle:5"].enabled)
+            # Bilingual embedded track beats MakeMKV Track-1 English default
+            self.assertFalse(by_key["emb:subtitle:3"].is_default)
+            self.assertTrue(by_key["emb:subtitle:4"].is_default)
+
+            # Override track_order + re-enable compat audio + check external default ordering
+            sub_eng = str(Path(tmp) / "movie.eng.srt")
+            sub_bi = str(Path(tmp) / "movie.chs&eng.ass")
+            inv2 = ScanInventory(
+                videos=[v],
+                subtitles=[
+                    SubtitleAsset("s_en", sub_eng, "movie.eng.srt", ".srt", tmp, "movie"),
+                    SubtitleAsset("s_bi", sub_bi, "movie.chs&eng.ass", ".ass", tmp, "movie"),
+                ],
+            )
+            bindings2 = [
+                _binding("s_en", "v1", sub_eng, "英语"),
+                _binding("s_bi", "v1", sub_bi, "简英"),
+            ]
+            plan_ext_default_first = core.build_episode_plan(v, probe, bindings2, inv2, preset)
+            ext_keys = [t.track_key for t in plan_ext_default_first.tracks if t.source == "external"]
+            self.assertEqual(ext_keys, ["ext:s_bi", "ext:s_en"])
+
+            ovr = EpisodeOverride(
+                video_id="v1",
+                track_overrides={"emb:audio:2": TrackOverride(enabled=True)},
+                track_order=["emb:video:0", "ext:s_en", "emb:audio:2", "emb:audio:1"],
+            )
+            plan_reordered = core.build_episode_plan(
+                v, probe, bindings2, inv2, preset, override=ovr
+            )
+            self.assertTrue(
+                next(t for t in plan_reordered.tracks if t.track_key == "emb:audio:2").enabled
+            )
+            self.assertEqual(
+                [t.track_key for t in plan_reordered.tracks[:4]],
+                ["emb:video:0", "ext:s_en", "emb:audio:2", "emb:audio:1"],
+            )
+
 
 class MuxQueueManagerTest(unittest.TestCase):
     def _make_plan(self, root: Path, vid: str, name: str) -> object:
