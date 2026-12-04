@@ -818,16 +818,68 @@ class UiAppApiAndStateTest(unittest.TestCase):
         self.assertFalse(created["drop_compat_audio"])
         self.assertEqual(created["default_priority_key"], "双语优先")
 
-        # MakeMKV manual key + refresh.
+        # MakeMKV key lifecycle: state omits raw key, invalid passcode returns 400,
+        # builtin unlock -> permanent, blank settings save preserves key,
+        # manual M-... key, and refreshed T-... beta key.
+        status, init_state = self.client.request("GET", "/api/state")
+        self.assertEqual(status, 200)
+        self.assertNotIn("makemkv_key", init_state["settings"])
+        self.assertFalse(init_state["makemkv_key_configured"])
+        self.assertEqual(init_state["makemkv_key_masked"], "")
+        self.assertEqual(init_state["makemkv_key_kind"], "")
+
+        status_bad, _ = self.client.request(
+            "POST", "/api/makemkv/key", {"key": "invalid-pass"}
+        )
+        self.assertEqual(status_bad, 400)
+
+        with patch(
+            "mkv_hub.mux_core.makemkv.unlock_builtin_makemkv_key",
+            side_effect=lambda p: (
+                "M-BuiltinMockPermanentKey1234" if p == "secret-pass" else None
+            ),
+        ):
+            status, mk_unlock = self.client.request(
+                "POST", "/api/makemkv/key", {"key": "secret-pass"}
+            )
+        self.assertEqual(status, 200)
+        self.assertTrue(mk_unlock["ok"])
+        self.assertEqual(mk_unlock["key_kind"], "permanent")
+        self.assertEqual(mk_unlock["masked_key"], "M-Bu****1234")
+        self.assertNotIn("makemkv_key", mk_unlock["state"]["settings"])
+        self.assertTrue(mk_unlock["state"]["makemkv_key_configured"])
+        self.assertEqual(mk_unlock["state"]["makemkv_key_kind"], "permanent")
+        self.assertEqual(mk_unlock["state"]["makemkv_key_masked"], "M-Bu****1234")
+        conf_text = (self.root / "settings.conf").read_text(encoding="utf-8")
+        self.assertIn("M-BuiltinMockPermanentKey1234", conf_text)
+
+        # Saving settings with blank makemkv_key preserves existing key.
+        status, saved_blank = self.client.request(
+            "POST", "/api/settings", {"makemkv_key": "", "concurrency": 2}
+        )
+        self.assertEqual(status, 200)
+        self.assertNotIn("makemkv_key", saved_blank["settings"])
+        self.assertTrue(saved_blank["makemkv_key_configured"])
+        self.assertEqual(saved_blank["makemkv_key_kind"], "permanent")
+        self.assertEqual(saved_blank["makemkv_key_masked"], "M-Bu****1234")
+        self.assertEqual(saved_blank["settings"]["concurrency"], 2)
+
+        # Manual M-... key.
         status, mk_res = self.client.request(
-            "POST", "/api/makemkv/key", {"key": "T-ManualKey123456789012345"}
+            "POST", "/api/makemkv/key", {"key": "M-ManualKey123456789012345"}
         )
         self.assertEqual(status, 200)
         self.assertTrue(mk_res["ok"])
+        self.assertEqual(mk_res["key_kind"], "permanent")
+        self.assertEqual(mk_res["masked_key"], "M-Ma****2345")
+        self.assertNotIn("makemkv_key", mk_res["state"]["settings"])
         self.assertTrue(mk_res["state"]["makemkv_key_configured"])
+        self.assertEqual(mk_res["state"]["makemkv_key_kind"], "permanent")
+        self.assertEqual(mk_res["state"]["makemkv_key_masked"], "M-Ma****2345")
         conf_text = (self.root / "settings.conf").read_text(encoding="utf-8")
-        self.assertIn("T-ManualKey123456789012345", conf_text)
+        self.assertIn("M-ManualKey123456789012345", conf_text)
 
+        # Refreshed T-... beta key.
         with patch(
             "mkv_hub.ui_app.state.refresh_makemkv_beta_key",
             return_value="T-RefreshedKey123456789012",
@@ -837,9 +889,12 @@ class UiAppApiAndStateTest(unittest.TestCase):
             )
         self.assertEqual(status, 200)
         self.assertTrue(mk_ref["ok"])
-        self.assertEqual(
-            mk_ref["state"]["settings"]["makemkv_key"], "T-RefreshedKey123456789012"
-        )
+        self.assertEqual(mk_ref["key_kind"], "beta")
+        self.assertEqual(mk_ref["masked_key"], "T-Re****9012")
+        self.assertNotIn("makemkv_key", mk_ref["state"]["settings"])
+        self.assertTrue(mk_ref["state"]["makemkv_key_configured"])
+        self.assertEqual(mk_ref["state"]["makemkv_key_kind"], "beta")
+        self.assertEqual(mk_ref["state"]["makemkv_key_masked"], "T-Re****9012")
 
 
 if __name__ == "__main__":
