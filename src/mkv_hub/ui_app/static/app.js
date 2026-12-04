@@ -6,6 +6,8 @@ const state = {
   pollTimer: null,
   importPathSeeded: false,
   authMode: null,
+  makemkvUnlockClicks: 0,
+  makemkvUnlockTimer: null,
 };
 
 const fsState = {
@@ -37,16 +39,21 @@ function $(id) {
   return document.getElementById(id);
 }
 
-function showToast(msg) {
+function showToast(msg, kind = "error") {
   const el = $("toast");
   if (!msg) {
+    el.classList.remove("ok");
     el.classList.add("hidden");
     return;
   }
   el.textContent = msg;
+  el.classList.toggle("ok", kind === "ok");
   el.classList.remove("hidden");
   clearTimeout(showToast._timer);
-  showToast._timer = setTimeout(() => el.classList.add("hidden"), 3500);
+  showToast._timer = setTimeout(() => {
+    el.classList.remove("ok");
+    el.classList.add("hidden");
+  }, 3500);
 }
 
 async function api(url, method = "GET", body = null) {
@@ -780,27 +787,26 @@ function renderSettings() {
   $("btn-clear-password").disabled = !auth.auth_required;
 
   const mkInp = $("set-makemkv-key");
-  const mkMasked = state.data?.makemkv_key_masked || "";
   if (document.activeElement !== mkInp) {
     mkInp.value = "";
   }
-  mkInp.placeholder = mkMasked
-    ? `已生效 ${mkMasked}（留空不修改）`
-    : "输入激活码或口令";
+  mkInp.removeAttribute("placeholder");
+  mkInp.placeholder = "";
 
-  const mkBadge = $("makemkv-key-badge");
-  const mkConfigured = Boolean(state.data?.makemkv_key_configured);
+  const mkStatus = $("makemkv-key-status");
   const mkKind = state.data?.makemkv_key_kind || "";
-  mkBadge.classList.toggle("ok", mkConfigured);
-  if (mkConfigured) {
-    mkBadge.textContent =
-      mkKind === "permanent"
-        ? "永久码"
-        : mkKind === "beta"
-          ? "免费码"
-          : "已设置";
+  if (mkKind === "beta") {
+    mkStatus.textContent = "已启用免费码";
+    mkStatus.classList.add("ok");
+  } else if (mkKind === "registered") {
+    mkStatus.textContent = "已启用注册码";
+    mkStatus.classList.add("ok");
+  } else if (mkKind === "builtin") {
+    mkStatus.textContent = "已启用内置码";
+    mkStatus.classList.add("ok");
   } else {
-    mkBadge.textContent = "未设置";
+    mkStatus.textContent = "未设置";
+    mkStatus.classList.remove("ok");
   }
 
   const badge = $("settings-tool-badge");
@@ -1065,6 +1071,33 @@ async function startMux(confirmedOverwrite = false) {
   } catch (err) {
     showToast(err.message);
   }
+}
+
+function resetMakemkvUnlockClicks() {
+  state.makemkvUnlockClicks = 0;
+  if (state.makemkvUnlockTimer) {
+    clearTimeout(state.makemkvUnlockTimer);
+    state.makemkvUnlockTimer = null;
+  }
+}
+
+function openUnlockModal() {
+  resetMakemkvUnlockClicks();
+  const inp = $("input-unlock-passcode");
+  const errEl = $("unlock-error");
+  inp.value = "";
+  errEl.textContent = "";
+  errEl.classList.add("hidden");
+  $("unlock-modal").classList.remove("hidden");
+  inp.focus();
+}
+
+function closeUnlockModal() {
+  $("unlock-modal").classList.add("hidden");
+  $("input-unlock-passcode").value = "";
+  const errEl = $("unlock-error");
+  errEl.textContent = "";
+  errEl.classList.add("hidden");
 }
 
 function bindEvents() {
@@ -1444,11 +1477,29 @@ function bindEvents() {
   });
 
   $("btn-apply-makemkv-key").addEventListener("click", async () => {
+    const inp = $("set-makemkv-key");
+    const val = inp.value.trim();
+    if (!val) {
+      state.makemkvUnlockClicks += 1;
+      if (state.makemkvUnlockTimer) {
+        clearTimeout(state.makemkvUnlockTimer);
+      }
+      if (state.makemkvUnlockClicks >= 7) {
+        openUnlockModal();
+      } else {
+        state.makemkvUnlockTimer = setTimeout(() => {
+          resetMakemkvUnlockClicks();
+        }, 5000);
+      }
+      return;
+    }
+    resetMakemkvUnlockClicks();
     try {
       const res = await api("/api/makemkv/key", "POST", {
-        key: $("set-makemkv-key").value.trim(),
+        action: "set",
+        key: val,
       });
-      $("set-makemkv-key").value = "";
+      inp.value = "";
       if (res.data.state) {
         applyState(res.data.state);
       }
@@ -1465,6 +1516,7 @@ function bindEvents() {
   });
 
   $("btn-refresh-makemkv-key").addEventListener("click", async () => {
+    resetMakemkvUnlockClicks();
     try {
       const res = await api("/api/makemkv/key", "POST", { action: "refresh" });
       $("set-makemkv-key").value = "";
@@ -1473,6 +1525,36 @@ function bindEvents() {
       }
     } catch (err) {
       showToast(err.message);
+    }
+  });
+
+  $("btn-unlock-cancel").addEventListener("click", closeUnlockModal);
+
+  $("btn-unlock-confirm").addEventListener("click", async () => {
+    const passcode = $("input-unlock-passcode").value;
+    const errEl = $("unlock-error");
+    errEl.classList.add("hidden");
+    errEl.textContent = "";
+    try {
+      const res = await api("/api/makemkv/key", "POST", {
+        action: "unlock",
+        passcode,
+      });
+      closeUnlockModal();
+      if (res.data.state) {
+        applyState(res.data.state);
+      }
+      showToast("已解锁内置密钥", "ok");
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove("hidden");
+    }
+  });
+
+  $("input-unlock-passcode").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      $("btn-unlock-confirm").click();
     }
   });
 
