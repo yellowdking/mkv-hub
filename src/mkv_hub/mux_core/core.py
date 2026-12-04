@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import replace
 from pathlib import Path
 from typing import Callable
 
 from mkv_hub.contracts import (
+    DEFAULT_PRIORITY_KEY,
     DEFAULT_PRIORITY_PRESETS,
     LANGUAGE_MAPPINGS,
     SUBTITLE_FORMAT_PRIORITY,
@@ -29,7 +31,11 @@ from mkv_hub.contracts import (
     TrackOverride,
     VideoAsset,
 )
-from mkv_hub.mux_core.backend import MkvmergeBackend, build_mkvmerge_command
+from mkv_hub.mux_core.backend import (
+    MkvmergeBackend,
+    build_mkvmerge_command,
+    normalize_audio_codec_label,
+)
 from mkv_hub.mux_core.config import ConfigStore
 
 _UTF8_EQUIVALENTS: frozenset[str] = frozenset(
@@ -66,10 +72,34 @@ def _resolve_language_codes(
     return fallback_bcp47 or "und", fallback_iso or "und"
 
 
+def _primary_audio_codec_label(
+    tracks: list[PlannedTrack] | None,
+    probe: MediaProbeResult | None,
+) -> str:
+    if tracks:
+        audio_tracks = [t for t in tracks if t.track_type == "audio" and t.enabled]
+        if audio_tracks:
+            default_audio = next((t for t in audio_tracks if t.is_default), None)
+            chosen = default_audio or audio_tracks[0]
+            if chosen.codec_label:
+                return chosen.codec_label
+    if probe is not None:
+        emb_audio = [t for t in probe.tracks if t.track_type == "audio"]
+        if emb_audio:
+            default_emb = next((t for t in emb_audio if t.is_default), None)
+            chosen_emb = default_emb or emb_audio[0]
+            return chosen_emb.codec_label or normalize_audio_codec_label(
+                chosen_emb.codec, chosen_emb.channels, chosen_emb.channel_layout
+            )
+    return ""
+
+
 def _format_output_filename(
     video: VideoAsset,
     preset: MuxPreset,
     override: EpisodeOverride | None,
+    probe: MediaProbeResult | None = None,
+    tracks: list[PlannedTrack] | None = None,
 ) -> str:
     if override and override.output_name:
         name = Path(override.output_name.strip()).name
@@ -81,17 +111,26 @@ def _format_output_filename(
             if video.episode_key.season is not None
             else ""
         )
+        acodec = _primary_audio_codec_label(tracks, probe)
         replacements = {
             "{name}": stem,
             "{title}": video.clean_title or stem,
             "{group}": video.group_key or "",
             "{episode}": video.episode_key.episode or "",
             "{season}": season_str,
+            "{resolution}": probe.resolution if probe else "",
+            "{vcodec}": probe.video_codec if probe else "",
+            "{hdr}": probe.hdr_type if probe else "",
+            "{acodec}": acodec,
         }
         name = template
         for token, value in replacements.items():
             name = name.replace(token, value)
-        name = Path(name.strip() or stem).name
+        name = re.sub(r"\.{2,}", ".", name)
+        name = re.sub(r" {2,}", " ", name)
+        name = re.sub(r"\s+\.", ".", name)
+        name = name.strip(" .")
+        name = Path(name or stem).name
 
     if not name.lower().endswith(".mkv"):
         name = f"{name}.mkv"
@@ -191,6 +230,20 @@ def _normalize_subtitle_flags(
     enabled_ext = [t for t in enabled_subs if t.source == "external"]
     enabled_emb = [t for t in enabled_subs if t.source == "embedded"]
 
+    priority_order = DEFAULT_PRIORITY_PRESETS.get(
+        default_priority_key,
+        DEFAULT_PRIORITY_PRESETS[DEFAULT_PRIORITY_KEY],
+    )
+
+    def _emb_rank(idx_track: tuple[int, PlannedTrack]) -> tuple[int, int, int]:
+        idx, track = idx_track
+        lang_rank = (
+            priority_order.index(track.language_label)
+            if track.language_label in priority_order
+            else len(priority_order)
+        )
+        return (lang_rank, 0 if track.is_default else 1, idx)
+
     if enabled_ext:
         non_effects_ext = [
             t
@@ -198,10 +251,6 @@ def _normalize_subtitle_flags(
             if not _is_effects(t) and _default_not_blocked(t)
         ]
         if non_effects_ext:
-            priority_order = DEFAULT_PRIORITY_PRESETS.get(
-                default_priority_key,
-                DEFAULT_PRIORITY_PRESETS["简日优先"],
-            )
 
             def _rank(idx_track: tuple[int, PlannedTrack]) -> tuple[int, int, float, int]:
                 idx, track = idx_track
@@ -230,15 +279,30 @@ def _normalize_subtitle_flags(
         emb_dialogue = [
             t for t in enabled_emb if not _is_effects(t) and _default_not_blocked(t)
         ]
-        kept_default = False
-        for t in enabled_emb:
-            if t in emb_dialogue and t.is_default and not kept_default:
-                kept_default = True
-            else:
-                t.is_default = False
+        if len(emb_dialogue) > 1:
+            _, winner = min(enumerate(emb_dialogue), key=_emb_rank)
+            for t in enabled_emb:
+                t.is_default = t.track_key == winner.track_key
+        else:
+            kept_default = False
+            for t in enabled_emb:
+                if t in emb_dialogue and t.is_default and not kept_default:
+                    kept_default = True
+                else:
+                    t.is_default = False
         return
 
-    # 3. No external subtitles enabled: preserve embedded default converged to <= 1.
+    # 3. No external subtitles enabled: rank multiple embedded subs by language priority,
+    #    or preserve single embedded default converged to <= 1.
+    non_effects_emb = [
+        t for t in enabled_emb if not _is_effects(t) and _default_not_blocked(t)
+    ]
+    if len(enabled_emb) > 1 and non_effects_emb:
+        _, winner = min(enumerate(non_effects_emb), key=_emb_rank)
+        for t in enabled_emb:
+            t.is_default = t.track_key == winner.track_key
+        return
+
     kept_default = False
     for t in enabled_emb:
         if t.is_default and _default_not_blocked(t) and not kept_default:
@@ -331,11 +395,6 @@ class MuxCore:
             or video.dir_path
             or str(Path(video.path).parent)
         )
-        output_filename = _format_output_filename(video, preset, override)
-        output_path = str(Path(output_dir) / output_filename)
-        duplicate_conflict = Path(output_path).exists() or _same_path(
-            output_path, video.path
-        )
 
         sub_assets_by_id: dict[str, SubtitleAsset] = {
             sub.id: sub for sub in inventory.subtitles
@@ -350,19 +409,31 @@ class MuxCore:
         for emb in probe.tracks:
             key = _embedded_track_key(emb)
             t_ovr = track_overrides.get(key)
+            emb_disabled_reason: str | None = None
 
             if emb.track_type == "video":
                 default_enabled = True
             elif emb.track_type == "audio":
-                default_enabled = keep_audio
+                if preset.drop_compat_audio and emb.is_compat_core:
+                    default_enabled = False
+                    if keep_audio:
+                        emb_disabled_reason = "兼容核心"
+                else:
+                    default_enabled = keep_audio
             else:
-                default_enabled = keep_subs
+                if emb.is_duplicate_sub:
+                    default_enabled = False
+                    if keep_subs:
+                        emb_disabled_reason = "重复字幕"
+                else:
+                    default_enabled = keep_subs
 
-            enabled = (
-                t_ovr.enabled
-                if t_ovr and t_ovr.enabled is not None
-                else default_enabled
-            )
+            if t_ovr and t_ovr.enabled is not None:
+                enabled = t_ovr.enabled
+                emb_disabled_reason = None
+            else:
+                enabled = default_enabled
+
             language_label = (
                 t_ovr.language_label
                 if t_ovr and t_ovr.language_label is not None
@@ -390,6 +461,15 @@ class MuxCore:
             if emb.track_type == "subtitle" and language_label == "特效":
                 effects_keys.add(key)
 
+            codec_label = emb.codec_label
+            if not codec_label and emb.codec:
+                if emb.track_type == "audio":
+                    codec_label = normalize_audio_codec_label(
+                        emb.codec, emb.channels, emb.channel_layout
+                    )
+                else:
+                    codec_label = emb.codec
+
             tracks.append(
                 PlannedTrack(
                     track_key=key,
@@ -404,6 +484,8 @@ class MuxCore:
                     track_name=track_name,
                     is_default=is_default,
                     is_forced=is_forced,
+                    disabled_reason=emb_disabled_reason,
+                    codec_label=codec_label,
                 )
             )
 
@@ -498,6 +580,7 @@ class MuxCore:
                     source_encoding=source_encoding,
                     needs_transcode=needs_transcode,
                     disabled_reason=disabled_reason,
+                    codec_label=ext.lstrip(".").upper(),
                 )
             )
 
@@ -508,6 +591,35 @@ class MuxCore:
             effects_keys,
             track_overrides,
             binding_scores,
+        )
+
+        # 3b. Apply explicit track_order or place default external subtitle first among externals.
+        if override and override.track_order:
+            order_map = {k: i for i, k in enumerate(override.track_order)}
+            tracks = [
+                t
+                for _, t in sorted(
+                    enumerate(tracks),
+                    key=lambda item: (
+                        0 if item[1].track_key in order_map else 1,
+                        order_map.get(item[1].track_key, item[0]),
+                    ),
+                )
+            ]
+        else:
+            ext_indices = [i for i, t in enumerate(tracks) if t.source == "external"]
+            if len(ext_indices) > 1:
+                ext_tracks = [tracks[i] for i in ext_indices]
+                ext_tracks.sort(key=lambda t: 0 if t.is_default else 1)
+                for idx, t in zip(ext_indices, ext_tracks):
+                    tracks[idx] = t
+
+        output_filename = _format_output_filename(
+            video, preset, override, probe=probe, tracks=tracks
+        )
+        output_path = str(Path(output_dir) / output_filename)
+        duplicate_conflict = Path(output_path).exists() or _same_path(
+            output_path, video.path
         )
 
         # 4. Resolve font attachments strictly for currently enabled ASS tracks.
