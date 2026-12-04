@@ -28,6 +28,7 @@
       <section id="tab-workbench" class="tab-panel active">
         <div class="toolbar">
           <div class="toolbar-group">
+            <button type="button" id="btn-expand-sidebar" class="btn hidden">▶ 片源</button>
             <button type="button" id="btn-refresh-media" class="btn">刷新片源</button>
             <button type="button" id="btn-pick-folder" class="btn">选择目录</button>
             <button type="button" id="btn-pick-files" class="btn">添加字幕</button>
@@ -42,141 +43,190 @@
           </div>
         </div>
 
-        <section id="context-strip" class="context-strip hidden">
-          <div class="summary-card">
-            <div class="summary-label">当前项目</div>
-            <div class="summary-value">
-              <span id="sum-project-name" class="summary-title"></span>
-              <span id="sum-project-badge" class="badge accent-badge"></span>
-            </div>
-          </div>
-          <div class="summary-card">
-            <div class="summary-label">视频规格</div>
-            <div id="sum-video-spec" class="summary-value">-</div>
-          </div>
-          <div class="summary-card">
-            <div id="sum-list-label" class="summary-label">播放列表</div>
-            <div id="sum-list-body" class="summary-value"></div>
-          </div>
-          <div class="summary-card">
-            <div class="summary-label">输出路径</div>
-            <div id="sum-output-path" class="summary-value mono">-</div>
-          </div>
-        </section>
-
         <section id="pending-panel" class="pending-panel hidden">
-          <div class="section-head">
-            <span class="section-title">待处理</span>
-            <span id="pending-count" class="badge warn">0</span>
+          <div class="section-head collapsible-head" data-collapse-target="pending-panel" data-collapse-key="pending">
+            <div class="head-left">
+              <span class="chevron">▾</span>
+              <span class="section-title">待处理</span>
+              <span id="pending-count" class="badge warn">0</span>
+            </div>
           </div>
           <div id="pending-list" class="pending-list"></div>
         </section>
 
         <div id="workbench-split" class="workbench-split">
-          <aside class="source-pane">
-            <div class="pane-head">
-              <span>片源</span>
-              <span id="media-source-count" class="badge">0</span>
+          <aside id="source-pane" class="source-pane">
+            <div id="source-section" class="source-section">
+              <div class="pane-head">
+                <div class="head-left">
+                  <span>片源</span>
+                  <span id="media-source-count" class="badge">0</span>
+                </div>
+                <button type="button" id="btn-collapse-sidebar" class="icon-btn">◀</button>
+              </div>
+              <div id="media-source-list" class="source-list"></div>
             </div>
-            <div id="media-source-list" class="source-list"></div>
+
+            <div id="splitter-left" class="splitter-h hidden" role="separator" aria-orientation="horizontal"></div>
 
             <div id="episode-section" class="episode-section hidden">
-              <div class="pane-head sub-pane-head">
-                <span>剧集</span>
-                <span id="episode-count-badge" class="badge">0</span>
+              <div class="pane-head sub-pane-head collapsible-head" data-collapse-target="episode-section" data-collapse-key="episodes">
+                <div class="head-left">
+                  <span class="chevron">▾</span>
+                  <span>剧集</span>
+                  <span id="episode-count-badge" class="badge">0</span>
+                </div>
               </div>
               <div id="group-list" class="group-list"></div>
             </div>
           </aside>
 
+          <div id="splitter-main" class="splitter-v" role="separator" aria-orientation="vertical"></div>
+
           <section class="inspector-pane">
             <div id="inspector-empty" class="empty-state">选择片源</div>
             <div id="inspector-body" class="inspector-body hidden">
-              <div class="inspector-head">
-                <div class="inspector-title-row">
-                  <span id="ep-source-name" class="ep-title"></span>
-                  <span id="ep-conflict-badge" class="badge danger hidden">重名</span>
+              <div id="project-card" class="project-card">
+                <div class="project-header">
+                  <div id="project-title-toggle" class="project-title-row collapsible-head" data-collapse-target="project-card" data-collapse-key="project">
+                    <span class="chevron">▾</span>
+                    <span id="ep-source-name" class="ep-title"></span>
+                    <span id="ep-type-badge" class="badge accent-badge"></span>
+                    <span id="ep-spec-pill" class="badge spec-pill hidden"></span>
+                    <span id="ep-conflict-badge" class="badge danger hidden">重名</span>
+                  </div>
+                  <div class="inspector-actions">
+                    <button type="button" id="btn-ep-bdinfo" class="btn small">BDInfo</button>
+                    <button type="button" id="btn-ep-preview" class="btn small">预览</button>
+                    <button type="button" id="btn-ep-reset" class="btn small">重置</button>
+                    <button type="button" id="btn-group-sync" class="btn small hidden">应用到全组</button>
+                  </div>
                 </div>
-                <div class="inspector-actions">
-                  <button type="button" id="btn-ep-bdinfo" class="btn">BDInfo</button>
-                  <button type="button" id="btn-ep-preview" class="btn">预览</button>
-                  <button type="button" id="btn-ep-reset" class="btn">重置</button>
-                  <button type="button" id="btn-group-sync" class="btn hidden">应用到全组</button>
-                </div>
-              </div>
 
-              <div class="ep-meta-row">
-                <label class="field inline-field">
-                  <span>输出文件名</span>
-                  <input type="text" id="input-ep-output-name" class="input" placeholder="输出文件名">
-                </label>
-                <label class="toggle-chip"><input type="checkbox" id="chk-keep-audio"><span>保留原音轨</span></label>
-                <label class="toggle-chip"><input type="checkbox" id="chk-keep-subs"><span>保留原字幕</span></label>
-                <label class="toggle-chip"><input type="checkbox" id="chk-attach-fonts"><span>挂载字体</span></label>
-                <label class="toggle-chip"><input type="checkbox" id="chk-drop-compat"><span>过滤兼容音轨</span></label>
+                <div id="project-meta-body" class="project-meta-body">
+                  <label id="bdmv-playlist-wrap" class="inline-meta-field playlist-field hidden" for="select-bdmv-playlist">
+                    <span>播放列表</span>
+                    <select id="select-bdmv-playlist" class="select"></select>
+                  </label>
+                  <div class="inline-meta-field output-name-field">
+                    <label for="input-ep-output-name">输出文件名</label>
+                    <input type="text" id="input-ep-output-name" class="input" placeholder="输出文件名">
+                    <span id="ep-output-dir-hint" class="output-dir-hint hidden"></span>
+                  </div>
+                  <div class="meta-toggles">
+                    <label class="toggle-chip"><input type="checkbox" id="chk-keep-audio"><span>保留原音轨</span></label>
+                    <label class="toggle-chip"><input type="checkbox" id="chk-keep-subs"><span>保留原字幕</span></label>
+                    <label class="toggle-chip"><input type="checkbox" id="chk-attach-fonts"><span>挂载字体</span></label>
+                  </div>
+                </div>
               </div>
 
               <div class="tracks-scroll">
-                <section id="section-video-tracks" class="track-section">
-                  <div class="track-section-head">
-                    <span>视频</span>
-                    <span id="count-video-tracks" class="badge">0</span>
+                <section id="section-video-tracks" class="track-section" data-section="video">
+                  <div class="track-section-head collapsible-head" data-collapse-target="section-video-tracks" data-collapse-key="video">
+                    <div class="head-left">
+                      <span class="chevron">▾</span>
+                      <span>视频</span>
+                      <span id="count-video-tracks" class="badge">0</span>
+                    </div>
                   </div>
                   <div class="section-table-wrap">
-                    <table class="tracks-table">
+                    <table class="tracks-table fixed-tracks">
+                      <colgroup>
+                        <col class="col-w-keep">
+                        <col class="col-w-order">
+                        <col class="col-w-spec">
+                        <col class="col-w-lang">
+                        <col class="col-w-name">
+                        <col class="col-w-def">
+                        <col class="col-w-forced">
+                        <col class="col-w-status">
+                      </colgroup>
                       <thead>
                         <tr>
-                          <th class="col-chk">保留</th>
+                          <th class="cell-center">保留</th>
+                          <th>顺序</th>
                           <th>规格</th>
                           <th>时长</th>
-                          <th>大小</th>
                           <th>轨道名</th>
+                          <th class="cell-center">默认</th>
+                          <th class="cell-center">强制</th>
+                          <th>状态</th>
                         </tr>
                       </thead>
                       <tbody id="video-tracks-tbody"></tbody>
                     </table>
                   </div>
+                  <div class="section-resizer" data-section="video"></div>
                 </section>
 
-                <section id="section-audio-tracks" class="track-section">
-                  <div class="track-section-head">
-                    <span>音频</span>
-                    <span id="count-audio-tracks" class="badge">0</span>
+                <section id="section-audio-tracks" class="track-section" data-section="audio">
+                  <div class="track-section-head collapsible-head" data-collapse-target="section-audio-tracks" data-collapse-key="audio">
+                    <div class="head-left">
+                      <span class="chevron">▾</span>
+                      <span>音频</span>
+                      <span id="count-audio-tracks" class="badge">0</span>
+                    </div>
                   </div>
                   <div class="section-table-wrap">
-                    <table class="tracks-table">
+                    <table class="tracks-table fixed-tracks">
+                      <colgroup>
+                        <col class="col-w-keep">
+                        <col class="col-w-order">
+                        <col class="col-w-spec">
+                        <col class="col-w-lang">
+                        <col class="col-w-name">
+                        <col class="col-w-def">
+                        <col class="col-w-forced">
+                        <col class="col-w-status">
+                      </colgroup>
                       <thead>
                         <tr>
-                          <th class="col-chk">保留</th>
-                          <th class="col-order">顺序</th>
+                          <th class="cell-center">保留</th>
+                          <th>顺序</th>
                           <th>编码</th>
                           <th>语言</th>
                           <th>轨道名</th>
-                          <th class="col-chk">默认</th>
+                          <th class="cell-center">默认</th>
+                          <th class="cell-center">强制</th>
                           <th>状态</th>
                         </tr>
                       </thead>
                       <tbody id="audio-tracks-tbody"></tbody>
                     </table>
                   </div>
+                  <div class="section-resizer" data-section="audio"></div>
                 </section>
 
-                <section id="section-sub-tracks" class="track-section">
-                  <div class="track-section-head">
-                    <span>字幕</span>
-                    <span id="count-sub-tracks" class="badge">0</span>
+                <section id="section-sub-tracks" class="track-section" data-section="sub">
+                  <div class="track-section-head collapsible-head" data-collapse-target="section-sub-tracks" data-collapse-key="sub">
+                    <div class="head-left">
+                      <span class="chevron">▾</span>
+                      <span>字幕</span>
+                      <span id="count-sub-tracks" class="badge">0</span>
+                    </div>
                   </div>
                   <div class="section-table-wrap">
-                    <table class="tracks-table">
+                    <table class="tracks-table fixed-tracks">
+                      <colgroup>
+                        <col class="col-w-keep">
+                        <col class="col-w-order">
+                        <col class="col-w-spec">
+                        <col class="col-w-lang">
+                        <col class="col-w-name">
+                        <col class="col-w-def">
+                        <col class="col-w-forced">
+                        <col class="col-w-status">
+                      </colgroup>
                       <thead>
                         <tr>
-                          <th class="col-chk">保留</th>
-                          <th class="col-order">顺序</th>
+                          <th class="cell-center">保留</th>
+                          <th>顺序</th>
                           <th>来源</th>
                           <th>语言</th>
                           <th>轨道名</th>
-                          <th class="col-chk">默认</th>
-                          <th class="col-chk">强制</th>
+                          <th class="cell-center">默认</th>
+                          <th class="cell-center">强制</th>
                           <th>状态</th>
                         </tr>
                       </thead>
@@ -184,6 +234,7 @@
                     </table>
                   </div>
                   <div id="fonts-bar" class="fonts-bar hidden"></div>
+                  <div class="section-resizer" data-section="sub"></div>
                 </section>
               </div>
             </div>
@@ -248,7 +299,6 @@
                 <label class="toggle-chip"><input type="checkbox" id="set-keep-audio"><span>保留原音轨</span></label>
                 <label class="toggle-chip"><input type="checkbox" id="set-keep-subs"><span>保留原字幕</span></label>
                 <label class="toggle-chip"><input type="checkbox" id="set-attach-fonts"><span>挂载字体</span></label>
-                <label class="toggle-chip"><input type="checkbox" id="set-drop-compat"><span>过滤兼容音轨</span></label>
               </div>
             </div>
             <label class="field full-span">

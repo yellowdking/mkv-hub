@@ -109,9 +109,21 @@ def _valid_duplicate_policy(value: Any) -> DuplicatePolicy:
     return "rename"
 
 
+_LEGACY_PRIORITY_KEYS: dict[str, str] = {
+    "简英优先": "双语优先",
+    "简日优先": "双语优先",
+    "繁日优先": "双语优先",
+    "繁英优先": "双语优先",
+}
+
+
 def _valid_priority_key(value: Any) -> str:
-    if isinstance(value, str) and value in DEFAULT_PRIORITY_PRESETS:
-        return value
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if cleaned in _LEGACY_PRIORITY_KEYS:
+            return _LEGACY_PRIORITY_KEYS[cleaned]
+        if cleaned in DEFAULT_PRIORITY_PRESETS:
+            return cleaned
     return DEFAULT_PRIORITY_KEY
 
 
@@ -257,11 +269,11 @@ class AppService:
                 getattr(self._settings, "keep_original_audio", True)
             ),
             "keep_original_subs": bool(
-                getattr(self._settings, "keep_original_subs", False)
+                getattr(self._settings, "keep_original_subs", True)
             ),
-            "attach_fonts": bool(getattr(self._settings, "attach_fonts", True)),
+            "attach_fonts": bool(getattr(self._settings, "attach_fonts", False)),
             "drop_compat_audio": bool(
-                getattr(self._settings, "drop_compat_audio", True)
+                getattr(self._settings, "drop_compat_audio", False)
             ),
         }
 
@@ -608,14 +620,14 @@ class AppService:
                 self._setting_value("keep_original_audio", True)
             ),
             keep_original_subs=bool(
-                self._setting_value("keep_original_subs", False)
+                self._setting_value("keep_original_subs", True)
             ),
-            attach_fonts=bool(self._setting_value("attach_fonts", True)),
+            attach_fonts=bool(self._setting_value("attach_fonts", False)),
             default_priority_key=priority_key,
             duplicate_policy=self._settings.duplicate_policy,
             output_dir=self.get_output_dir(),
             filename_template="{name}",
-            drop_compat_audio=bool(self._setting_value("drop_compat_audio", True)),
+            drop_compat_audio=bool(self._setting_value("drop_compat_audio", False)),
         )
 
     def import_paths(
@@ -1023,8 +1035,7 @@ class AppService:
                     or emb_track.language_label == "未知"
                 ):
                     t_ov.language_label = bd_track.language_label
-                if bd_track.track_name:
-                    t_ov.track_name = bd_track.track_name
+                t_ov.track_name = bd_track.track_name if bd_track.track_name else None
 
             emb_subs = [t for t in probe.tracks if t.track_type == "subtitle"]
             for bd_track, emb_track in zip(parsed.subtitle_tracks, emb_subs):
@@ -1035,8 +1046,7 @@ class AppService:
                     or emb_track.language_label == "未知"
                 ):
                     t_ov.language_label = bd_track.language_label
-                if bd_track.track_name:
-                    t_ov.track_name = bd_track.track_name
+                t_ov.track_name = bd_track.track_name if bd_track.track_name else None
 
             if parsed.disc_title and override.output_name is None:
                 clean_title = re.sub(r'[\\/:*?"<>|\r\n]+', " ", parsed.disc_title)
@@ -1430,9 +1440,9 @@ class AppService:
             for key, default in (
                 ("default_priority_key", DEFAULT_PRIORITY_KEY),
                 ("keep_original_audio", True),
-                ("keep_original_subs", False),
-                ("attach_fonts", True),
-                ("drop_compat_audio", True),
+                ("keep_original_subs", True),
+                ("attach_fonts", False),
+                ("drop_compat_audio", False),
             ):
                 settings_dict[key] = self._setting_value(key, default)
 
