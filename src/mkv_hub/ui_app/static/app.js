@@ -4,6 +4,8 @@ const state = {
   selectedVideoId: null,
   editingPresetId: null,
   pollTimer: null,
+  importPathSeeded: false,
+  authMode: null,
 };
 
 const fsState = {
@@ -55,6 +57,13 @@ async function api(url, method = "GET", body = null) {
   }
   const resp = await fetch(url, opts);
   const payload = await resp.json().catch(() => ({}));
+  if (resp.status === 401 && payload.auth_required) {
+    renderAuthModal({
+      auth_required: true,
+      authenticated: false,
+      setup_pending: false,
+    });
+  }
   if (!resp.ok && resp.status !== 409) {
     throw new Error(payload.error || "操作失败");
   }
@@ -88,12 +97,56 @@ function ensureSelections() {
   }
 }
 
+function renderAuthModal(auth) {
+  const modal = $("auth-modal");
+  const errEl = $("auth-error");
+  errEl.classList.add("hidden");
+  errEl.textContent = "";
+
+  if (auth?.auth_required && !auth?.authenticated) {
+    state.authMode = "login";
+    $("auth-modal-title").textContent = "登录";
+    $("input-auth-password").placeholder = "密码";
+    $("input-auth-password").value = "";
+    $("btn-auth-login").classList.remove("hidden");
+    $("btn-auth-skip").classList.add("hidden");
+    $("btn-auth-save").classList.add("hidden");
+    modal.classList.remove("hidden");
+    return;
+  }
+
+  if (!auth?.auth_required && auth?.setup_pending && !window.pywebview) {
+    state.authMode = "setup";
+    $("auth-modal-title").textContent = "访问密码";
+    $("input-auth-password").placeholder = "设置密码（可跳过）";
+    $("input-auth-password").value = "";
+    $("btn-auth-login").classList.add("hidden");
+    $("btn-auth-skip").classList.remove("hidden");
+    $("btn-auth-save").classList.remove("hidden");
+    modal.classList.remove("hidden");
+    return;
+  }
+
+  state.authMode = null;
+  modal.classList.add("hidden");
+}
+
+function showAuthError(msg) {
+  const errEl = $("auth-error");
+  errEl.textContent = msg;
+  errEl.classList.remove("hidden");
+}
+
 function renderTopbar() {
   const tools = state.data?.tools || {};
   const pill = $("tool-status-pill");
   pill.textContent = tools.status_text || "缺少 mkvmerge";
   pill.classList.toggle("ok", Boolean(tools.mkvmerge_available));
   pill.classList.toggle("missing", !tools.mkvmerge_available);
+
+  const auth = state.data?.auth || {};
+  const logoutBtn = $("btn-logout");
+  logoutBtn.classList.toggle("hidden", !(auth.auth_required && auth.authenticated));
 
   const queue = state.data?.queue || [];
   const activeCount = queue.filter(
@@ -328,8 +381,10 @@ function renderInspector() {
   const tbody = $("tracks-tbody");
   tbody.innerHTML = "";
   const languages = state.data?.language_labels || [];
+  const tracks = plan.tracks || [];
 
-  for (const track of plan.tracks || []) {
+  for (let idx = 0; idx < tracks.length; idx += 1) {
+    const track = tracks[idx];
     const tr = document.createElement("tr");
     if (!track.enabled) {
       tr.classList.add("disabled-row");
@@ -350,6 +405,12 @@ function renderInspector() {
     // 类型
     const tdType = document.createElement("td");
     tdType.textContent = TYPE_LABELS[track.track_type] || track.track_type;
+    if (track.codec_label) {
+      const cb = document.createElement("span");
+      cb.className = "badge codec-badge";
+      cb.textContent = track.codec_label;
+      tdType.appendChild(cb);
+    }
     tr.appendChild(tdType);
 
     // 来源
@@ -428,6 +489,30 @@ function renderInspector() {
     }
     tr.appendChild(tdForced);
 
+    // 顺序
+    const tdOrder = document.createElement("td");
+    const orderBox = document.createElement("div");
+    orderBox.className = "order-btns";
+
+    const btnUp = document.createElement("button");
+    btnUp.type = "button";
+    btnUp.className = "btn small";
+    btnUp.textContent = "↑";
+    btnUp.disabled = idx === 0;
+    btnUp.addEventListener("click", () => moveTrack(vid, tracks, idx, -1));
+    orderBox.appendChild(btnUp);
+
+    const btnDown = document.createElement("button");
+    btnDown.type = "button";
+    btnDown.className = "btn small";
+    btnDown.textContent = "↓";
+    btnDown.disabled = idx === tracks.length - 1;
+    btnDown.addEventListener("click", () => moveTrack(vid, tracks, idx, 1));
+    orderBox.appendChild(btnDown);
+
+    tdOrder.appendChild(orderBox);
+    tr.appendChild(tdOrder);
+
     // 状态
     const tdReason = document.createElement("td");
     if (track.disabled_reason) {
@@ -474,6 +559,24 @@ async function patchTrack(videoId, trackKey, fields) {
     const res = await api("/api/episode/override", "POST", {
       video_id: videoId,
       track: { track_key: trackKey, ...fields },
+    });
+    applyState(res.data);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function moveTrack(videoId, tracks, idx, delta) {
+  const targetIdx = idx + delta;
+  if (targetIdx < 0 || targetIdx >= tracks.length) return;
+  const order = tracks.map((t) => t.track_key);
+  const tmp = order[idx];
+  order[idx] = order[targetIdx];
+  order[targetIdx] = tmp;
+  try {
+    const res = await api("/api/episode/override", "POST", {
+      video_id: videoId,
+      track_order: order,
     });
     applyState(res.data);
   } catch (err) {
@@ -643,32 +746,39 @@ function renderPresets() {
   const current = presets.find((p) => p.id === state.editingPresetId);
   if (current) {
     $("preset-name").value = current.name || "";
-    $("preset-priority").value = current.default_priority_key || "简日优先";
+    $("preset-priority").value = current.default_priority_key || "双语优先";
     $("preset-duplicate").value = current.duplicate_policy || "rename";
     $("preset-template").value = current.filename_template || "{name}";
     $("preset-output-dir").value = current.output_dir || "";
     $("preset-keep-audio").checked = Boolean(current.keep_original_audio);
     $("preset-keep-subs").checked = Boolean(current.keep_original_subs);
     $("preset-attach-fonts").checked = Boolean(current.attach_fonts);
+    $("preset-drop-compat").checked = Boolean(current.drop_compat_audio ?? true);
   } else {
     $("preset-name").value = "";
-    $("preset-priority").value = priorities[0] || "简日优先";
+    $("preset-priority").value = priorities[0] || "双语优先";
     $("preset-duplicate").value = "rename";
     $("preset-template").value = "{name}";
     $("preset-output-dir").value = "";
     $("preset-keep-audio").checked = true;
     $("preset-keep-subs").checked = false;
     $("preset-attach-fonts").checked = true;
+    $("preset-drop-compat").checked = true;
   }
 }
 
 function renderSettings() {
   const s = state.data?.settings || {};
   const tools = state.data?.tools || {};
+  const auth = state.data?.auth || {};
   $("set-mkvmerge-path").value = s.mkvmerge_path || tools.mkvmerge_path || "";
   $("set-concurrency").value = String(s.concurrency || 1);
   $("set-duplicate").value = s.duplicate_policy || "rename";
+  $("set-input-dir").value = s.input_dir || "";
   $("set-output-dir").value = s.output_dir || "";
+  $("set-password").value = "";
+  $("btn-clear-password").disabled = !auth.auth_required;
+  $("set-makemkv-key").value = s.makemkv_key || "";
 
   const badge = $("settings-tool-badge");
   badge.textContent = tools.status_text || "缺少 mkvmerge";
@@ -678,8 +788,19 @@ function renderSettings() {
 
 function applyState(nextData) {
   state.data = nextData;
+  const inpPath = $("input-import-path");
+  if (
+    !state.importPathSeeded &&
+    inpPath &&
+    !inpPath.value.trim() &&
+    nextData?.settings?.input_dir
+  ) {
+    inpPath.value = nextData.settings.input_dir;
+    state.importPathSeeded = true;
+  }
   ensureSelections();
   renderTopbar();
+  renderAuthModal(nextData?.auth);
   renderPresetSelect();
   renderPending();
   renderGroups();
@@ -1048,6 +1169,31 @@ function bindEvents() {
     });
   }
 
+  $("btn-ep-bdinfo").addEventListener("click", () => {
+    if (!state.selectedVideoId) return;
+    $("bdinfo-textarea").value = "";
+    $("bdinfo-modal").classList.remove("hidden");
+  });
+
+  $("btn-bdinfo-cancel").addEventListener("click", () => {
+    $("bdinfo-modal").classList.add("hidden");
+  });
+
+  $("btn-bdinfo-apply").addEventListener("click", async () => {
+    if (!state.selectedVideoId) return;
+    const rawText = $("bdinfo-textarea").value;
+    try {
+      const res = await api("/api/episode/bdinfo", "POST", {
+        video_id: state.selectedVideoId,
+        raw_text: rawText,
+      });
+      $("bdinfo-modal").classList.add("hidden");
+      applyState(res.data);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
   $("btn-ep-preview").addEventListener("click", () => {
     if (state.selectedVideoId) {
       openPreviewModal(state.selectedVideoId);
@@ -1123,6 +1269,7 @@ function bindEvents() {
         keep_original_audio: $("preset-keep-audio").checked,
         keep_original_subs: $("preset-keep-subs").checked,
         attach_fonts: $("preset-attach-fonts").checked,
+        drop_compat_audio: $("preset-drop-compat").checked,
       };
       const res = await api("/api/presets", "POST", payload);
       const saved = (res.data.presets || []).find((p) => p.name === payload.name);
@@ -1167,6 +1314,22 @@ function bindEvents() {
         await openFsModal({
           mode: "output_dir",
           targetInputId: "preset-output-dir",
+        });
+      }
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("btn-set-input-browse").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/dialog/output_dir", "POST", {});
+      if (res.data.supported && res.data.path) {
+        $("set-input-dir").value = res.data.path;
+      } else if (!res.data.supported) {
+        await openFsModal({
+          mode: "output_dir",
+          targetInputId: "set-input-dir",
         });
       }
     } catch (err) {
@@ -1248,14 +1411,95 @@ function bindEvents() {
     }
   });
 
+  $("btn-clear-password").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/settings", "POST", { clear_password: true });
+      applyState(res.data);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("btn-refresh-makemkv-key").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/makemkv/key", "POST", { action: "refresh" });
+      if (res.data.state) {
+        applyState(res.data.state);
+      }
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("btn-logout").addEventListener("click", async () => {
+    try {
+      await api("/api/auth/logout", "POST", {});
+      if (state.pollTimer) {
+        clearInterval(state.pollTimer);
+        state.pollTimer = null;
+      }
+      await initApp();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("btn-auth-login").addEventListener("click", async () => {
+    const password = $("input-auth-password").value;
+    try {
+      await api("/api/auth/login", "POST", { password });
+      renderAuthModal({ auth_required: true, authenticated: true, setup_pending: false });
+      await refresh();
+    } catch (err) {
+      showAuthError(err.message);
+    }
+  });
+
+  $("btn-auth-save").addEventListener("click", async () => {
+    const password = $("input-auth-password").value;
+    try {
+      await api("/api/auth/setup", "POST", { password, skip: false });
+      renderAuthModal({ auth_required: true, authenticated: true, setup_pending: false });
+      await refresh();
+    } catch (err) {
+      showAuthError(err.message);
+    }
+  });
+
+  $("btn-auth-skip").addEventListener("click", async () => {
+    try {
+      await api("/api/auth/setup", "POST", { password: "", skip: true });
+      renderAuthModal({ auth_required: false, authenticated: true, setup_pending: false });
+      await refresh();
+    } catch (err) {
+      showAuthError(err.message);
+    }
+  });
+
+  $("input-auth-password").addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    if (state.authMode === "login") {
+      $("btn-auth-login").click();
+    } else if (state.authMode === "setup") {
+      $("btn-auth-save").click();
+    }
+  });
+
   $("btn-save-settings").addEventListener("click", async () => {
     try {
-      const res = await api("/api/settings", "POST", {
+      const payload = {
         mkvmerge_path: $("set-mkvmerge-path").value.trim(),
         concurrency: Number($("set-concurrency").value || 1),
         duplicate_policy: $("set-duplicate").value,
+        input_dir: $("set-input-dir").value.trim(),
         output_dir: $("set-output-dir").value.trim(),
-      });
+        makemkv_key: $("set-makemkv-key").value.trim(),
+      };
+      const newPassword = $("set-password").value;
+      if (newPassword && newPassword.trim()) {
+        payload.password = newPassword;
+      }
+      const res = await api("/api/settings", "POST", payload);
       applyState(res.data);
     } catch (err) {
       showToast(err.message);
@@ -1295,9 +1539,19 @@ async function refresh() {
   applyState(res.data);
 }
 
-window.__mkvHubRefresh = () => refresh().catch(() => {});
+async function initApp() {
+  const statusRes = await api("/api/auth/status");
+  const auth = statusRes.data || {};
+  if (auth.auth_required && !auth.authenticated) {
+    renderAuthModal(auth);
+    return;
+  }
+  await refresh();
+}
+
+window.__mkvHubRefresh = () => initApp().catch(() => {});
 
 document.addEventListener("DOMContentLoaded", () => {
   bindEvents();
-  refresh().catch((err) => showToast(err.message));
+  initApp().catch((err) => showToast(err.message));
 });
