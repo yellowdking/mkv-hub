@@ -609,9 +609,11 @@ class MkvHubRequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/makemkv/key":
                 action = body.get("action")
                 key = body.get("key")
+                passcode = body.get("passcode")
                 res = self._service.update_makemkv_key(
                     action=str(action) if action else None,
                     key=str(key) if key is not None else None,
+                    passcode=str(passcode) if passcode is not None else None,
                 )
                 _mark_authenticated_payload(res)
                 self._send_json(HTTPStatus.OK, res)
