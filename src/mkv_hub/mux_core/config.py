@@ -10,21 +10,22 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from mkv_hub.contracts import AppSettings, DuplicatePolicy, MuxPreset
+from mkv_hub.contracts import DEFAULT_PRIORITY_KEY, AppSettings, DuplicatePolicy, MuxPreset
 
 _VALID_DUPLICATE_POLICIES: frozenset[str] = frozenset({"rename", "skip", "overwrite"})
 
 DEFAULT_PRESETS: tuple[MuxPreset, ...] = (
     MuxPreset(
         id="default",
-        name="简日优先",
+        name="双语优先",
         keep_original_audio=True,
         keep_original_subs=False,
         attach_fonts=True,
-        default_priority_key="简日优先",
+        default_priority_key="双语优先",
         duplicate_policy="rename",
         output_dir="",
         filename_template="{name}",
+        drop_compat_audio=True,
     ),
     MuxPreset(
         id="chs",
@@ -36,19 +37,56 @@ DEFAULT_PRESETS: tuple[MuxPreset, ...] = (
         duplicate_policy="rename",
         output_dir="",
         filename_template="{name}",
+        drop_compat_audio=True,
     ),
     MuxPreset(
         id="cht",
-        name="繁日优先",
+        name="繁体优先",
         keep_original_audio=True,
         keep_original_subs=False,
         attach_fonts=True,
-        default_priority_key="繁日优先",
+        default_priority_key="繁体优先",
         duplicate_policy="rename",
         output_dir="",
         filename_template="{name}",
+        drop_compat_audio=True,
+    ),
+    MuxPreset(
+        id="chs-en",
+        name="简英优先",
+        keep_original_audio=True,
+        keep_original_subs=False,
+        attach_fonts=True,
+        default_priority_key="简英优先",
+        duplicate_policy="rename",
+        output_dir="",
+        filename_template="{name}",
+        drop_compat_audio=True,
+    ),
+    MuxPreset(
+        id="chs-jp",
+        name="简日优先",
+        keep_original_audio=True,
+        keep_original_subs=False,
+        attach_fonts=True,
+        default_priority_key="简日优先",
+        duplicate_policy="rename",
+        output_dir="",
+        filename_template="{name}",
+        drop_compat_audio=True,
     ),
 )
+
+
+def default_input_dir() -> str:
+    """Resolve default media input directory from env vars or container /output mount."""
+    for env_key in ("MKV_HUB_INPUT_DIR", "MKV_HUB_MEDIA_DIR"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
+    if os.name != "nt" and Path("/output").is_dir():
+        return "/output"
+    return ""
 
 
 def _clamp_concurrency(value: Any) -> int:
@@ -72,10 +110,11 @@ def _clone_preset(preset: MuxPreset) -> MuxPreset:
         keep_original_audio=bool(preset.keep_original_audio),
         keep_original_subs=bool(preset.keep_original_subs),
         attach_fonts=bool(preset.attach_fonts),
-        default_priority_key=str(preset.default_priority_key or "简日优先"),
+        default_priority_key=str(preset.default_priority_key or DEFAULT_PRIORITY_KEY),
         duplicate_policy=_normalize_duplicate_policy(preset.duplicate_policy),
         output_dir=str(preset.output_dir or ""),
         filename_template=str(preset.filename_template or "{name}"),
+        drop_compat_audio=bool(preset.drop_compat_audio),
     )
 
 
@@ -87,6 +126,10 @@ def _clone_settings(settings: AppSettings) -> AppSettings:
         default_preset_id=str(settings.default_preset_id or "default"),
         duplicate_policy=_normalize_duplicate_policy(settings.duplicate_policy),
         output_dir=str(settings.output_dir or ""),
+        input_dir=str(settings.input_dir or ""),
+        password_hash=str(settings.password_hash or ""),
+        auth_setup_done=bool(settings.auth_setup_done),
+        makemkv_key=str(settings.makemkv_key or ""),
     )
 
 
@@ -115,19 +158,20 @@ class ConfigStore:
         """Load settings and presets from disk, seeding defaults when absent."""
         with self._lock:
             if not self._path.exists():
-                self._settings = AppSettings()
+                self._settings = AppSettings(input_dir=default_input_dir())
                 self._presets = [_clone_preset(p) for p in DEFAULT_PRESETS]
                 return self.get_settings(), self.list_presets()
 
             try:
                 raw = json.loads(self._path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
-                self._settings = AppSettings()
+                self._settings = AppSettings(input_dir=default_input_dir())
                 self._presets = [_clone_preset(p) for p in DEFAULT_PRESETS]
                 return self.get_settings(), self.list_presets()
 
             raw_settings = raw.get("settings") if isinstance(raw, dict) else None
             if isinstance(raw_settings, dict):
+                raw_input_dir = str(raw_settings.get("input_dir", "") or "").strip()
                 self._settings = AppSettings(
                     mkvmerge_path=str(raw_settings.get("mkvmerge_path", "")),
                     ffmpeg_path=str(raw_settings.get("ffmpeg_path", "")),
@@ -137,9 +181,13 @@ class ConfigStore:
                         raw_settings.get("duplicate_policy", "rename")
                     ),
                     output_dir=str(raw_settings.get("output_dir", "")),
+                    input_dir=raw_input_dir or default_input_dir(),
+                    password_hash=str(raw_settings.get("password_hash", "") or ""),
+                    auth_setup_done=bool(raw_settings.get("auth_setup_done", False)),
+                    makemkv_key=str(raw_settings.get("makemkv_key", "") or ""),
                 )
             else:
-                self._settings = AppSettings()
+                self._settings = AppSettings(input_dir=default_input_dir())
 
             raw_presets = raw.get("presets") if isinstance(raw, dict) else None
             parsed_presets: list[MuxPreset] = []
@@ -160,12 +208,16 @@ class ConfigStore:
                             keep_original_audio=bool(item.get("keep_original_audio", True)),
                             keep_original_subs=bool(item.get("keep_original_subs", False)),
                             attach_fonts=bool(item.get("attach_fonts", True)),
-                            default_priority_key=str(item.get("default_priority_key", "简日优先") or "简日优先"),
+                            default_priority_key=str(
+                                item.get("default_priority_key", DEFAULT_PRIORITY_KEY)
+                                or DEFAULT_PRIORITY_KEY
+                            ),
                             duplicate_policy=_normalize_duplicate_policy(
                                 item.get("duplicate_policy", "rename")
                             ),
                             output_dir=str(item.get("output_dir", "")),
                             filename_template=str(item.get("filename_template", "{name}") or "{name}"),
+                            drop_compat_audio=bool(item.get("drop_compat_audio", True)),
                         )
                     )
 
