@@ -45,12 +45,12 @@ from mkv_hub.mux_core import (
     classify_makemkv_key,
     default_input_dir,
     ensure_makemkv_defaults,
-    mask_makemkv_key,
     parse_bdinfo,
     read_makemkv_key,
     refresh_makemkv_beta_key,
-    resolve_makemkv_key_input,
     set_makemkv_key,
+    unlock_builtin_makemkv_key,
+    validate_direct_makemkv_key,
 )
 from mkv_hub.sub_engine import SubtitleEngine
 from mkv_hub.ui_app.auth import AuthManager, hash_password
@@ -572,23 +572,39 @@ class AppService:
             return self.get_state()
 
     def update_makemkv_key(
-        self, *, action: str | None = None, key: str | None = None
+        self,
+        *,
+        action: str | None = None,
+        key: str | None = None,
+        passcode: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             config_dir = self._config_store.path.parent
             settings_conf, _ = ensure_makemkv_defaults(config_dir)
             if action == "refresh":
                 resolved_key = refresh_makemkv_beta_key(settings_conf)
-            else:
-                resolved_key, _ = resolve_makemkv_key_input(str(key or ""))
+                key_kind = "beta"
+            elif action == "unlock":
+                raw_pass = str(passcode if passcode is not None else (key or "")).strip()
+                if not raw_pass:
+                    raise ValueError("请输入口令")
+                resolved_key = unlock_builtin_makemkv_key(raw_pass)
+                if resolved_key is None:
+                    raise ValueError("口令错误")
                 set_makemkv_key(resolved_key, settings_conf)
+                key_kind = "builtin"
+            elif action in (None, "", "set"):
+                resolved_key, key_kind = validate_direct_makemkv_key(str(key or ""))
+                set_makemkv_key(resolved_key, settings_conf)
+            else:
+                raise ValueError("无效操作")
 
             self._settings.makemkv_key = resolved_key
+            self._settings.makemkv_key_source = key_kind
             self._settings = self._config_store.save_settings(self._settings)
             return {
                 "ok": True,
-                "masked_key": mask_makemkv_key(resolved_key),
-                "key_kind": classify_makemkv_key(resolved_key),
+                "key_kind": key_kind,
                 "state": self.get_state(authenticated=True),
             }
 
@@ -885,12 +901,13 @@ class AppService:
             if "makemkv_key" in payload:
                 raw_mk = str(payload["makemkv_key"] or "").strip()
                 if raw_mk:
-                    resolved_key, _ = resolve_makemkv_key_input(raw_mk)
+                    resolved_key, key_kind = validate_direct_makemkv_key(raw_mk)
                     settings_conf, _ = ensure_makemkv_defaults(
                         self._config_store.path.parent
                     )
                     set_makemkv_key(resolved_key, settings_conf)
                     self._settings.makemkv_key = resolved_key
+                    self._settings.makemkv_key_source = key_kind
             if bool(payload.get("clear_password")):
                 self._settings.password_hash = ""
                 self._settings.auth_setup_done = True
@@ -931,7 +948,13 @@ class AppService:
             settings_dict = asdict(self._settings)
             settings_dict.pop("password_hash", None)
             settings_dict.pop("makemkv_key", None)
+            settings_dict.pop("makemkv_key_source", None)
             eff_key = self._effective_makemkv_key()
+            eff_source = (
+                self._settings.makemkv_key_source
+                if self._settings.makemkv_key.strip()
+                else ""
+            )
             return {
                 "imported_paths": list(self._imported_paths),
                 "tools": self._serialize_tool_status(self._tool_status),
@@ -940,8 +963,7 @@ class AppService:
                     self._settings, authenticated=authenticated
                 ),
                 "makemkv_key_configured": bool(eff_key),
-                "makemkv_key_masked": mask_makemkv_key(eff_key),
-                "makemkv_key_kind": classify_makemkv_key(eff_key),
+                "makemkv_key_kind": classify_makemkv_key(eff_key, source=eff_source),
                 "presets": [asdict(p) for p in self._presets],
                 "active_preset_id": self._active_preset_id,
                 "priority_keys": list(DEFAULT_PRIORITY_PRESETS.keys()),
