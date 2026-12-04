@@ -37,10 +37,13 @@ class DockerAssetsTest(unittest.TestCase):
             "MKV_HUB_HOST=0.0.0.0",
             "MKV_HUB_PORT=8080",
             "MKV_HUB_CONFIG=/config/config.json",
-            "MKV_HUB_INPUT_DIR=/output",
-            "MKV_HUB_MEDIA_DIR=/output",
+            "MKV_HUB_MEDIA_DIR=/media",
+            "MKV_HUB_INPUT_DIR=/media",
+            "MKV_HUB_OUTPUT_DIR=/output",
         ):
             self.assertIn(env_pair, text)
+        self.assertNotIn("MKV_HUB_INPUT_DIR=/output", text)
+        self.assertNotIn("MKV_HUB_MEDIA_DIR=/output", text)
         self.assertIn('VOLUME ["/config", "/media", "/output"]', text)
         self.assertIn("EXPOSE 8080", text)
         self.assertIn("HEALTHCHECK", text)
@@ -128,6 +131,9 @@ class DockerAssetsTest(unittest.TestCase):
         self.assertIn("docker build -t mkv-hub:ci .", text)
         self.assertIn("127.0.0.1:18080:8080", text)
         for token in (
+            "$SMOKE_DIR/config:/config",
+            "$SMOKE_DIR/media:/media",
+            "$SMOKE_DIR/output:/output",
             "/api/health",
             "/api/auth/status",
             "/api/auth/setup",
@@ -136,6 +142,9 @@ class DockerAssetsTest(unittest.TestCase):
             "CookieJar",
             "401",
             "/api/state",
+            "fixed_dirs",
+            "priority_keys",
+            "default_priority_key",
             "/api/makemkv/key",
             "unlock",
             "invalid-pass",
@@ -148,20 +157,29 @@ class DockerAssetsTest(unittest.TestCase):
             "makemkv_key_masked",
             "双语优先",
             "input_dir",
+            "output_dir",
             "/config/nocore.mmcp.xml",
             "/config/settings.conf",
             "mkvmerge_available",
             "已就绪",
             "/api/fs/list",
-            "/output/Show",
+            "/api/media/scan",
+            "/media/Show",
             "Demo.01.chs.eng.ass",
-            "/media/Out",
+            "/output/Demo.01.mkv",
+            "Test.Movie.2026.1080p.Blu-ray.AVC-Group",
+            "BACKUP",
+            "00001.mpls",
+            "00000.mpls",
+            "source_type",
+            "bdmv",
             "/api/import",
             "/api/queue/start",
             "gb18030",
             "::error title=Docker smoke failure::",
         ):
             self.assertIn(token, text)
+        self.assertNotIn("active_preset_id", text)
 
     def test_docker_publish_workflow_configuration(self) -> None:
         text = _read_text(".github/workflows/docker-publish.yml")

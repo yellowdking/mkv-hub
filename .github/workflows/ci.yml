@@ -70,9 +70,9 @@ jobs:
         run: |
           set +e
           bash -eo pipefail <<'SMOKE' > smoke_output.log 2>&1
-          TMP_ROOT="$(mktemp -d)"
-          mkdir -p "${TMP_ROOT}/config" "${TMP_ROOT}/media/Out" "${TMP_ROOT}/output/Show"
-          chmod 777 "${TMP_ROOT}/config" "${TMP_ROOT}/media" "${TMP_ROOT}/media/Out" "${TMP_ROOT}/output" "${TMP_ROOT}/output/Show"
+          SMOKE_DIR="$(mktemp -d)"
+          mkdir -p "$SMOKE_DIR/config" "$SMOKE_DIR/media" "$SMOKE_DIR/output"
+          chmod 777 "$SMOKE_DIR/config" "$SMOKE_DIR/media" "$SMOKE_DIR/output"
 
           cleanup() {
             rc=$?
@@ -81,7 +81,7 @@ jobs:
               docker logs mkv-hub-ci || true
             fi
             docker rm -f mkv-hub-ci >/dev/null 2>&1 || true
-            rm -rf "${TMP_ROOT}"
+            rm -rf "$SMOKE_DIR"
           }
           trap cleanup EXIT
 
@@ -89,9 +89,9 @@ jobs:
             -p 127.0.0.1:18080:8080 \
             -e PUID="$(id -u)" \
             -e PGID="$(id -g)" \
-            -v "${TMP_ROOT}/config:/config" \
-            -v "${TMP_ROOT}/media:/media" \
-            -v "${TMP_ROOT}/output:/output" \
+            -v "$SMOKE_DIR/config:/config" \
+            -v "$SMOKE_DIR/media:/media" \
+            -v "$SMOKE_DIR/output:/output" \
             mkv-hub:ci
 
           python3 - <<'PY'
@@ -180,17 +180,18 @@ jobs:
 
           code, fs_res = req_json("GET", "/api/fs/list?include_files=1")
           assert code == 200, code
-          assert fs_res["current_path"] == "/output", fs_res
+          assert fs_res["current_path"] == "/media", fs_res
 
           code, state = req_json("GET", "/api/state")
           assert code == 200, code
           tools = state["tools"]
           assert tools["mkvmerge_available"] is True, tools
           assert tools["status_text"] == "已就绪", tools
-          assert state["active_preset_id"] == "default", state
-          default_presets = [p for p in state["presets"] if p["id"] == "default"]
-          assert default_presets and default_presets[0]["name"] == "双语优先", state["presets"]
-          assert state["settings"]["input_dir"] == "/output", state["settings"]
+          assert state.get("fixed_dirs") is True, state
+          assert state["settings"]["input_dir"] == "/media", state["settings"]
+          assert state["settings"]["output_dir"] == "/output", state["settings"]
+          assert "双语优先" in state.get("priority_keys", []), state
+          assert state["settings"].get("default_priority_key") == "双语优先", state["settings"]
 
           code, bad_unlock_res = req_json(
               "POST",
@@ -263,6 +264,9 @@ jobs:
 
           gen_script = textwrap.dedent("""
               import pathlib, struct, subprocess, tempfile
+
+              show_dir = pathlib.Path("/media/Show")
+              show_dir.mkdir(parents=True, exist_ok=True)
               with tempfile.TemporaryDirectory() as d:
                   ivf = pathlib.Path(d) / "seed.ivf"
                   vp8 = bytes([0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A, 16, 0, 16, 0]) + b"\\x00" * 16
@@ -270,11 +274,12 @@ jobs:
                   frm = struct.pack("<IQ", len(vp8), 0)
                   ivf.write_bytes(hdr + frm + vp8)
                   r = subprocess.run(
-                      ["mkvmerge", "-o", "/output/Show/Demo.01.mkv", str(ivf)],
+                      ["mkvmerge", "-o", str(show_dir / "Demo.01.mkv"), str(ivf)],
                       capture_output=True,
                       text=True,
                   )
                   assert r.returncode == 0, r.stdout + r.stderr
+
               ass = (
                   "[Script Info]\\n"
                   "ScriptType: v4.00+\\n\\n"
@@ -287,7 +292,43 @@ jobs:
                   "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\\n"
                   "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,测试简体中文字幕\\\\NTest English Subtitle\\n"
               )
-              pathlib.Path("/output/Show/Demo.01.chs.eng.ass").write_bytes(ass.encode("gb18030"))
+              (show_dir / "Demo.01.chs.eng.ass").write_bytes(ass.encode("gb18030"))
+
+              def make_mpls(clip_name: str, duration_sec: int, chapters: int) -> bytes:
+                  in_t = 45000
+                  out_t = in_t + duration_sec * 45000
+                  item_body = (
+                      clip_name.encode("ascii")[:5].ljust(5, b"0")
+                      + b"M2TS"
+                      + b"\\x00" * 5
+                      + struct.pack(">II", in_t, out_t)
+                      + b"\\x00" * 12
+                  )
+                  play_item = struct.pack(">H", len(item_body)) + item_body
+                  pl_section = struct.pack(">IHHH", 6 + len(play_item), 0, 1, 0) + play_item
+                  marks = (b"\\x00\\x01" + b"\\x00" * 12) * chapters
+                  pm_section = struct.pack(">IH", 2 + len(marks), chapters) + marks
+                  pl_start = 40
+                  pm_start = pl_start + len(pl_section)
+                  hdr = b"MPLS0200" + struct.pack(">III", pl_start, pm_start, 0) + b"\\x00" * 20
+                  return hdr + pl_section + pm_section
+
+              disc_dir = pathlib.Path("/media/Test.Movie.2026.1080p.Blu-ray.AVC-Group")
+              playlist_dir = disc_dir / "BDMV" / "PLAYLIST"
+              stream_dir = disc_dir / "BDMV" / "STREAM"
+              backup_pl_dir = disc_dir / "BDMV" / "BACKUP" / "PLAYLIST"
+              playlist_dir.mkdir(parents=True, exist_ok=True)
+              stream_dir.mkdir(parents=True, exist_ok=True)
+              backup_pl_dir.mkdir(parents=True, exist_ok=True)
+
+              (stream_dir / "00000.m2ts").write_bytes(b"\\x00\\x00\\x00\\x00\\x47" + b"\\x00" * (3 * 1024 * 1024 - 5))
+              (stream_dir / "00099.m2ts").write_bytes(b"\\x00\\x00\\x00\\x00\\x47" + b"\\x00" * 1019)
+
+              main_mpls = make_mpls("00000", 5400, 12)
+              menu_mpls = make_mpls("00099", 5, 0)
+              (playlist_dir / "00001.mpls").write_bytes(main_mpls)
+              (playlist_dir / "00000.mpls").write_bytes(menu_mpls)
+              (backup_pl_dir / "00001.mpls").write_bytes(main_mpls)
           """)
           subprocess.run(
               ["docker", "exec", "-i", "mkv-hub-ci", "python", "-"],
@@ -296,13 +337,38 @@ jobs:
               check=True,
           )
 
-          code, _ = req_json("POST", "/api/settings", {"output_dir": "/media/Out"})
-          assert code == 200, code
+          code, scan_res = req_json("POST", "/api/media/scan", {})
+          assert code == 200, (code, scan_res)
+          media_sources = (
+              scan_res.get("media_sources")
+              if "media_sources" in scan_res
+              else scan_res.get("state", {}).get("media_sources")
+              if isinstance(scan_res.get("state"), dict) and "media_sources" in scan_res["state"]
+              else scan_res.get("sources")
+          )
+          if media_sources is None:
+              _, st_scan = req_json("GET", "/api/state")
+              media_sources = st_scan.get("media_sources", [])
+          assert any(
+              s.get("name") == "Show" or s.get("path") == "/media/Show"
+              for s in media_sources
+          ), media_sources
+          assert any(
+              s.get("name") == "Test.Movie.2026.1080p.Blu-ray.AVC-Group"
+              for s in media_sources
+          ), media_sources
 
-          code, imported = req_json("POST", "/api/import", {"paths": ["/output/Show"]})
+          code, imported = req_json(
+              "POST",
+              "/api/import",
+              {"paths": ["/media/Show"], "replace": True},
+          )
           assert code == 200, code
           assert len(imported["groups"]) == 1, imported
           assert imported["groups"][0]["matched_count"] == 1, imported["groups"]
+          show_plan = next(iter(imported["plans_by_video"].values()))
+          assert show_plan["output_dir"] == "/output", show_plan
+          assert show_plan["output_path"] == "/output/Demo.01.mkv", show_plan
 
           code, started = req_json("POST", "/api/queue/start", {})
           assert code == 200, started
@@ -320,7 +386,8 @@ jobs:
           assert len(jobs) == 1, jobs
           assert jobs[0]["status"] == "done", jobs[0]
           out_path = jobs[0]["output_path"]
-          assert out_path.startswith("/media/Out/"), out_path
+          assert out_path == "/output/Demo.01.mkv", out_path
+          assert jobs[0]["title"] and not jobs[0]["title"].lower().endswith(".mpls"), jobs[0]
 
           probe_out = subprocess.check_output(
               ["docker", "exec", "mkv-hub-ci", "mkvmerge", "-J", out_path],
@@ -329,7 +396,45 @@ jobs:
           probe = json.loads(probe_out)
           track_types = [t["type"] for t in probe["tracks"]]
           assert "video" in track_types and "subtitles" in track_types, probe
-          print("Docker smoke passed:", out_path, track_types)
+
+          utf8_check = subprocess.check_output(
+              [
+                  "docker",
+                  "exec",
+                  "mkv-hub-ci",
+                  "python",
+                  "-c",
+                  (
+                      "import pathlib; "
+                      "raw = pathlib.Path('/output/Demo.01.mkv').read_bytes(); "
+                      "assert '测试简体中文字幕'.encode('utf-8') in raw; "
+                      "print('utf8_ok')"
+                  ),
+              ],
+              text=True,
+          )
+          assert "utf8_ok" in utf8_check, utf8_check
+
+          code, bdmv_imported = req_json(
+              "POST",
+              "/api/import",
+              {"paths": ["/media/Test.Movie.2026.1080p.Blu-ray.AVC-Group"], "replace": True},
+          )
+          assert code == 200, code
+          assert len(bdmv_imported["videos"]) == 1, bdmv_imported["videos"]
+          assert len(bdmv_imported["groups"]) == 1, bdmv_imported["groups"]
+          assert len(bdmv_imported["groups"][0]["videos"]) == 1, bdmv_imported["groups"]
+          bdmv_vid = bdmv_imported["groups"][0]["videos"][0]
+          bdmv_plan = bdmv_imported["plans_by_video"][bdmv_vid["id"]]
+          source_type = bdmv_vid.get("source_type") or bdmv_plan.get("source_type")
+          assert source_type == "bdmv", (bdmv_vid, bdmv_plan)
+          playlist_name = bdmv_vid.get("playlist_name") or bdmv_plan.get("playlist_name")
+          assert playlist_name == "00001.mpls", (bdmv_vid, bdmv_plan)
+          playlists = bdmv_vid.get("playlists") or bdmv_plan.get("playlists") or []
+          assert len(playlists) == 1 and playlists[0]["playlist_name"] == "00001.mpls", playlists
+          assert bdmv_plan["output_dir"] == "/output", bdmv_plan
+          assert bdmv_plan["output_filename"] == "Test.Movie.2026.1080p.Blu-ray.AVC-Group.mkv", bdmv_plan
+          print("Docker smoke passed:", out_path, bdmv_plan["output_filename"], track_types)
           PY
           SMOKE
           rc=$?

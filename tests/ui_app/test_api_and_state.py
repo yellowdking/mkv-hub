@@ -6,6 +6,7 @@ import http.cookiejar
 import importlib
 import json
 import os
+import struct
 import sys
 import tempfile
 import threading
@@ -20,13 +21,34 @@ from unittest.mock import MagicMock, patch
 
 from mkv_hub.contracts import EmbeddedTrack, MediaProbeResult
 from mkv_hub.mux_core import FakeMuxBackend
-from mkv_hub.ui_app.auth import AuthManager, hash_password, verify_password
+from mkv_hub.ui_app.auth import hash_password, verify_password
 from mkv_hub.ui_app.desktop import extract_drop_paths
 from mkv_hub.ui_app.main import build_parser
 from mkv_hub.ui_app.server import DialogHandlers, create_http_server, list_filesystem
 from mkv_hub.ui_app.state import AppService, is_desktop_open_supported
 
 ui_main = importlib.import_module("mkv_hub.ui_app.main")
+
+
+def _make_mpls(clip_name: str, duration_sec: int, chapters: int) -> bytes:
+    """Build a minimal valid MPLS0200 binary referencing clip_name.m2ts."""
+    in_t = 45000
+    out_t = in_t + duration_sec * 45000
+    item_body = (
+        clip_name.encode("ascii")[:5].ljust(5, b"0")
+        + b"M2TS"
+        + b"\x00" * 5
+        + struct.pack(">II", in_t, out_t)
+        + b"\x00" * 12
+    )
+    play_item = struct.pack(">H", len(item_body)) + item_body
+    pl_section = struct.pack(">IHHH", 6 + len(play_item), 0, 1, 0) + play_item
+    marks = (b"\x00\x01" + b"\x00" * 12) * chapters
+    pm_section = struct.pack(">IH", 2 + len(marks), chapters) + marks
+    pl_start = 40
+    pm_start = pl_start + len(pl_section)
+    hdr = b"MPLS0200" + struct.pack(">III", pl_start, pm_start, 0) + b"\x00" * 20
+    return hdr + pl_section + pm_section
 
 
 class _HttpClient:
@@ -93,16 +115,26 @@ class UiAppApiAndStateTest(unittest.TestCase):
             encoding="utf-8",
         )
 
-        probe_map = {
+        self.probe_map = {
             str(self.ep1): MediaProbeResult(
                 path=str(self.ep1),
                 container="Matroska",
+                resolution="1080p",
+                video_codec="HEVC",
+                hdr_type="SDR",
+                duration_ms=1440000,
                 tracks=[
-                    EmbeddedTrack(track_id=0, track_type="video", codec="HEVC"),
+                    EmbeddedTrack(
+                        track_id=0,
+                        track_type="video",
+                        codec="HEVC",
+                        codec_label="HEVC",
+                    ),
                     EmbeddedTrack(
                         track_id=1,
                         track_type="audio",
                         codec="AAC",
+                        codec_label="AAC 2.0",
                         language="ja",
                         language_label="日语",
                         is_default=True,
@@ -111,6 +143,7 @@ class UiAppApiAndStateTest(unittest.TestCase):
                         track_id=2,
                         track_type="subtitle",
                         codec="ASS",
+                        codec_label="ASS",
                         language="en",
                         language_label="英语",
                         is_default=True,
@@ -120,12 +153,22 @@ class UiAppApiAndStateTest(unittest.TestCase):
             str(self.ep2): MediaProbeResult(
                 path=str(self.ep2),
                 container="Matroska",
+                resolution="1080p",
+                video_codec="HEVC",
+                hdr_type="SDR",
+                duration_ms=1440000,
                 tracks=[
-                    EmbeddedTrack(track_id=0, track_type="video", codec="HEVC"),
+                    EmbeddedTrack(
+                        track_id=0,
+                        track_type="video",
+                        codec="HEVC",
+                        codec_label="HEVC",
+                    ),
                     EmbeddedTrack(
                         track_id=1,
                         track_type="audio",
                         codec="AAC",
+                        codec_label="AAC 2.0",
                         language="ja",
                         language_label="日语",
                         is_default=True,
@@ -134,6 +177,7 @@ class UiAppApiAndStateTest(unittest.TestCase):
                         track_id=2,
                         track_type="subtitle",
                         codec="ASS",
+                        codec_label="ASS",
                         language="en",
                         language_label="英语",
                         is_default=True,
@@ -142,7 +186,7 @@ class UiAppApiAndStateTest(unittest.TestCase):
             ),
         }
         self.backend = FakeMuxBackend(
-            probe_map=probe_map,
+            probe_map=self.probe_map,
             step_delay=0.01,
             progress_steps=(50, 100),
             write_output=True,
@@ -153,7 +197,7 @@ class UiAppApiAndStateTest(unittest.TestCase):
             config_path=self.root / "config.json",
         )
         self.dialogs = DialogHandlers(
-            pick_files=lambda: [str(self.ep1)],
+            pick_files=lambda: [str(self.sub_extra)],
             pick_folder=lambda: [str(self.media_dir)],
             pick_output_dir=lambda: str(self.out_dir),
         )
@@ -175,6 +219,7 @@ class UiAppApiAndStateTest(unittest.TestCase):
         status, html = self.client.get_raw("/")
         self.assertEqual(status, 200)
         self.assertIn("mkv-hub", html)
+        self.assertNotIn('data-tab="presets"', html)
 
         status_css, css = self.client.get_raw("/styles.css")
         self.assertEqual(status_css, 200)
@@ -191,6 +236,10 @@ class UiAppApiAndStateTest(unittest.TestCase):
         self.assertEqual(status_health, 200)
         self.assertTrue(health["ok"])
 
+        # Removed /api/presets route returns 404.
+        status_presets, _ = self.client.request("GET", "/api/presets")
+        self.assertEqual(status_presets, 404)
+
     def test_import_pending_override_sync_reset_and_preview(self) -> None:
         status, state = self.client.request(
             "POST", "/api/import", {"paths": [str(self.media_dir)]}
@@ -201,12 +250,17 @@ class UiAppApiAndStateTest(unittest.TestCase):
         self.assertEqual(group["total_videos"], 2)
         self.assertEqual(group["matched_count"], 2)
 
+        # Rich probe metadata is serialized on both video and plan.
+        vid1 = group["videos"][0]["id"]
+        vid2 = group["videos"][1]["id"]
+        self.assertEqual(group["videos"][0]["resolution"], "1080p")
+        self.assertEqual(group["videos"][0]["video_codec"], "HEVC")
+        self.assertEqual(state["plans_by_video"][vid1]["hdr_type"], "SDR")
+
         # Unmatched bonus_track.srt appears in pending_subtitles.
         pending = state["pending_subtitles"]
         self.assertEqual(len(pending), 1)
         bonus_id = pending[0]["subtitle_id"]
-        vid1 = group["videos"][0]["id"]
-        vid2 = group["videos"][1]["id"]
 
         # Assign bonus_track.srt to video 1.
         status, state = self.client.request(
@@ -263,7 +317,6 @@ class UiAppApiAndStateTest(unittest.TestCase):
         )
         self.assertEqual(updated_sub1["track_name"], "简体中文")
         self.assertTrue(updated_sub1["is_default"])
-        # Single default invariant across subtitles.
         default_subs = [
             t for t in plan1["tracks"] if t["track_type"] == "subtitle" and t["is_default"]
         ]
@@ -299,7 +352,7 @@ class UiAppApiAndStateTest(unittest.TestCase):
         self.assertEqual(synced_audio2["language_label"], "简日")
         self.assertEqual(synced_audio2["track_name"], "日语原声")
 
-        # Subsequent episode override (output_name) on episode 2 must preserve synced track overrides and font computation.
+        # Subsequent episode override (output_name) on episode 2 preserves synced track overrides.
         status, state = self.client.request(
             "POST",
             "/api/episode/override",
@@ -339,53 +392,30 @@ class UiAppApiAndStateTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(state["groups"], [])
 
-    def test_presets_settings_dialogs_and_overwrite_confirmation(self) -> None:
-        # Presets CRUD.
-        status, state = self.client.request(
-            "POST",
-            "/api/presets",
-            {
-                "name": "测试预设",
-                "default_priority_key": "简体优先",
-                "duplicate_policy": "overwrite",
-                "output_dir": str(self.out_dir),
-                "keep_original_audio": True,
-                "keep_original_subs": False,
-                "attach_fonts": True,
-            },
-        )
-        self.assertEqual(status, 200)
-        created = next(p for p in state["presets"] if p["name"] == "测试预设")
-
-        status, state = self.client.request(
-            "POST", "/api/presets/select", {"preset_id": created["id"]}
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(state["active_preset_id"], created["id"])
-
-        # Default preset cannot be deleted.
-        status_del_def, _ = self.client.request("DELETE", "/api/presets/default")
-        self.assertEqual(status_del_def, 400)
-
-        status_del, state = self.client.request(
-            "DELETE", f"/api/presets/{created['id']}"
-        )
-        self.assertEqual(status_del, 200)
-        self.assertFalse(any(p["id"] == created["id"] for p in state["presets"]))
-
-        # Settings clamping and persistence.
+    def test_settings_dialogs_and_overwrite_confirmation(self) -> None:
+        # Settings clamping, priority/track flags, and persistence.
         status, state = self.client.request(
             "POST",
             "/api/settings",
             {
+                "default_priority_key": "简体优先",
+                "keep_original_audio": True,
+                "keep_original_subs": True,
+                "attach_fonts": True,
+                "drop_compat_audio": False,
                 "concurrency": 99,
                 "duplicate_policy": "overwrite",
                 "output_dir": str(self.out_dir),
             },
         )
         self.assertEqual(status, 200)
+        self.assertNotIn("presets", state)
+        self.assertEqual(state["settings"]["default_priority_key"], "简体优先")
+        self.assertTrue(state["settings"]["keep_original_subs"])
+        self.assertFalse(state["settings"]["drop_compat_audio"])
         self.assertEqual(state["settings"]["concurrency"], 4)
         self.assertEqual(state["settings"]["duplicate_policy"], "overwrite")
+        self.assertEqual(state["settings"]["output_dir"], str(self.out_dir))
 
         # Import via dialog bridge & check overwrite confirmation.
         status, dlg_res = self.client.request("POST", "/api/dialog/folder", {})
@@ -420,10 +450,209 @@ class UiAppApiAndStateTest(unittest.TestCase):
                 break
             time.sleep(0.05)
         self.assertTrue(jobs and all(j["status"] == "done" for j in jobs))
+        self.assertTrue(all(not j["title"].endswith(".mkv") for j in jobs))
 
         status, state = self.client.request("POST", "/api/queue/clear_done", {})
         self.assertEqual(status, 200)
         self.assertEqual(state["queue"], [])
+
+    def test_media_sources_replace_switching_bdmv_playlists_and_fixed_dirs(self) -> None:
+        lib_dir = self.root / "MediaRoot"
+        lib_dir.mkdir()
+
+        # 1) BDMV movie with two feature playlists + tiny menu + BACKUP duplicate.
+        bdmv_title = "Fall.2.Deadpoint.2026.1080p.Blu-ray.AVC.DTS-HD.MA5.1-DiY@HDHome"
+        disc_dir = lib_dir / bdmv_title
+        pl_dir = disc_dir / "BDMV" / "PLAYLIST"
+        st_dir = disc_dir / "BDMV" / "STREAM"
+        bk_st_dir = disc_dir / "BDMV" / "BACKUP" / "STREAM"
+        pl_dir.mkdir(parents=True)
+        st_dir.mkdir(parents=True)
+        bk_st_dir.mkdir(parents=True)
+
+        (st_dir / "00001.m2ts").write_bytes(b"\x47" * (3 * 1024 * 1024))
+        (st_dir / "00002.m2ts").write_bytes(b"\x47" * (2 * 1024 * 1024))
+        (st_dir / "00099.m2ts").write_bytes(b"\x47" * 2048)
+        # Huge dummy file inside BACKUP must NOT inflate discovered size_bytes.
+        (bk_st_dir / "00001.m2ts").write_bytes(b"\x47" * (4 * 1024 * 1024))
+
+        pl1_path = pl_dir / "00001.mpls"
+        pl2_path = pl_dir / "00002.mpls"
+        pl_menu = pl_dir / "00000.mpls"
+        pl1_path.write_bytes(_make_mpls("00001", 6380, 16))
+        pl2_path.write_bytes(_make_mpls("00002", 5900, 12))
+        pl_menu.write_bytes(_make_mpls("00099", 8, 0))
+
+        self.backend.set_probe(
+            str(pl1_path),
+            MediaProbeResult(
+                path=str(pl1_path),
+                container="MPEG-TS",
+                resolution="1080p",
+                video_codec="AVC",
+                hdr_type="SDR",
+                duration_ms=6380000,
+                tracks=[
+                    EmbeddedTrack(track_id=0, track_type="video", codec="AVC", codec_label="AVC"),
+                    EmbeddedTrack(
+                        track_id=1,
+                        track_type="audio",
+                        codec="DTS-HD Master Audio",
+                        codec_label="DTS-HD.MA 5.1",
+                        channels=6,
+                        language="en",
+                        language_label="英语",
+                        is_default=True,
+                    ),
+                ],
+            ),
+        )
+        self.backend.set_probe(
+            str(pl2_path),
+            MediaProbeResult(
+                path=str(pl2_path),
+                container="MPEG-TS",
+                resolution="1080p",
+                video_codec="AVC",
+                hdr_type="SDR",
+                duration_ms=5900000,
+                tracks=[
+                    EmbeddedTrack(track_id=0, track_type="video", codec="AVC", codec_label="AVC"),
+                    EmbeddedTrack(
+                        track_id=1,
+                        track_type="audio",
+                        codec="TrueHD",
+                        codec_label="TrueHD 7.1",
+                        channels=8,
+                        language="en",
+                        language_label="英语",
+                        is_default=True,
+                    ),
+                ],
+            ),
+        )
+
+        # 2) Depth-2 category folder holding a BDMV disc + ISO + standalone video.
+        cat_dir = lib_dir / "Collection"
+        nested_disc = cat_dir / "Nested.Disc.2025.1080p.Blu-ray"
+        (nested_disc / "BDMV" / "PLAYLIST").mkdir(parents=True)
+        (nested_disc / "BDMV" / "index.bdmv").write_bytes(b"INDX0200")
+        (lib_dir / "Sample.Disc.iso").write_bytes(b"ISO9660")
+        (lib_dir / "Standalone.Movie.mkv").write_bytes(b"mkv")
+
+        status, _ = self.client.request(
+            "POST",
+            "/api/settings",
+            {"input_dir": str(lib_dir), "output_dir": str(self.out_dir)},
+        )
+        self.assertEqual(status, 200)
+
+        status, src_res = self.client.request("GET", "/api/media/sources")
+        self.assertEqual(status, 200)
+        by_name = {s["name"]: s for s in src_res["media_sources"]}
+        self.assertEqual(by_name[bdmv_title]["kind"], "bdmv")
+        # Size excludes the 4 MiB BACKUP stream (~5 MiB, strictly < 6 MiB).
+        self.assertLess(by_name[bdmv_title]["size_bytes"], 6 * 1024 * 1024)
+        self.assertEqual(by_name["Nested.Disc.2025.1080p.Blu-ray"]["kind"], "bdmv")
+        self.assertEqual(by_name["Sample.Disc"]["kind"], "iso")
+        self.assertEqual(by_name["Standalone.Movie.mkv"]["kind"], "video")
+
+        status_scan, scan_state = self.client.request("POST", "/api/media/scan", {})
+        self.assertEqual(status_scan, 200)
+        self.assertEqual(len(scan_state["media_sources"]), 4)
+
+        # First import Show folder, then import BDMV with default replace=True -> switches cleanly!
+        status, st_show = self.client.request(
+            "POST", "/api/import", {"paths": [str(self.media_dir)]}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(st_show["videos"]), 2)
+
+        status, st_bdmv = self.client.request(
+            "POST", "/api/import", {"paths": [str(disc_dir)]}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(st_bdmv["imported_paths"], [os.path.normpath(str(disc_dir))])
+        self.assertEqual(len(st_bdmv["videos"]), 1)
+        vid = st_bdmv["videos"][0]["id"]
+        plan = st_bdmv["plans_by_video"][vid]
+        self.assertEqual(plan["source_type"], "bdmv")
+        self.assertEqual(plan["project_name"], bdmv_title)
+        self.assertEqual(plan["playlist_name"], "00001.mpls")
+        self.assertEqual(plan["output_filename"], f"{bdmv_title}.mkv")
+        self.assertGreaterEqual(len(plan["playlists"]), 2)
+
+        # Attach an external ASS subtitle onto the active BDMV project with replace=False.
+        ext_sub = self.root / f"{bdmv_title}.chs.ass"
+        ext_sub.write_text(
+            "[Script Info]\nTitle: T\n\n[Events]\nDialogue: 0,0:00:01.00,0:00:03.00,Default,中文字幕\n",
+            encoding="utf-8",
+        )
+        status, st_with_sub = self.client.request(
+            "POST",
+            "/api/import",
+            {"paths": [str(ext_sub)], "replace": False},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(st_with_sub["videos"]), 1)
+        vid = st_with_sub["videos"][0]["id"]
+        self.assertTrue(
+            any(
+                t["source"] == "external" and t["filename"] == ext_sub.name
+                for t in st_with_sub["plans_by_video"][vid]["tracks"]
+            )
+        )
+
+        # Switch BDMV playlist from 00001.mpls to 00002.mpls via /api/episode/override.
+        status, st_switched = self.client.request(
+            "POST",
+            "/api/episode/override",
+            {"video_id": vid, "playlist_name": "00002.mpls"},
+        )
+        self.assertEqual(status, 200)
+        switched_plan = st_switched["plans_by_video"][vid]
+        self.assertEqual(switched_plan["playlist_name"], "00002.mpls")
+        self.assertEqual(switched_plan["chapter_count"], 12)
+        self.assertTrue(
+            any(t["codec_label"] == "TrueHD 7.1" for t in switched_plan["tracks"])
+        )
+
+        # Enqueue BDMV job and verify job.title is clean project name (NEVER 00002.mpls).
+        status, start_res = self.client.request("POST", "/api/queue/start", {})
+        self.assertEqual(status, 200)
+        q_jobs = start_res["state"]["queue"]
+        self.assertTrue(q_jobs)
+        self.assertEqual(q_jobs[-1]["title"], bdmv_title)
+        self.assertNotIn(".mpls", q_jobs[-1]["title"].lower())
+        self.assertEqual(q_jobs[-1]["playlist_name"], "00002.mpls")
+
+        # Reset episode override restores main playlist 00001.mpls.
+        status, st_reset = self.client.request(
+            "POST", "/api/episode/reset", {"video_id": vid}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            st_reset["plans_by_video"][vid]["playlist_name"], "00001.mpls"
+        )
+
+        # Container mode locks input_dir=/media and output_dir=/output (fixed_dirs=True).
+        with patch.dict(
+            os.environ,
+            {
+                "MKV_HUB_CONTAINER": "1",
+                "MKV_HUB_INPUT_DIR": "/media",
+                "MKV_HUB_OUTPUT_DIR": "/output",
+            },
+        ):
+            status, c_state = self.client.request(
+                "POST",
+                "/api/settings",
+                {"input_dir": "/custom/in", "output_dir": "/custom/out"},
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(c_state["fixed_dirs"])
+            self.assertEqual(c_state["settings"]["input_dir"], "/media")
+            self.assertEqual(c_state["settings"]["output_dir"], "/output")
 
     def test_desktop_dnd_and_cli_args(self) -> None:
         paths = extract_drop_paths(
@@ -523,6 +752,15 @@ class UiAppApiAndStateTest(unittest.TestCase):
         (browse_root / "subs.ass").write_text("", encoding="utf-8")
         (browse_root / "readme.txt").write_text("ignore", encoding="utf-8")
 
+        # BDMV directory hides BACKUP folder when browsing.
+        bdmv_dir = browse_root / "BDMV"
+        (bdmv_dir / "PLAYLIST").mkdir(parents=True)
+        (bdmv_dir / "BACKUP").mkdir(parents=True)
+        q_bdmv = urllib.parse.urlencode({"path": str(bdmv_dir)})
+        status_bdmv, data_bdmv = self.client.request("GET", f"/api/fs/list?{q_bdmv}")
+        self.assertEqual(status_bdmv, 200)
+        self.assertEqual([e["name"] for e in data_bdmv["entries"]], ["PLAYLIST"])
+
         q_dirs = urllib.parse.urlencode({"path": str(browse_root), "include_files": "0"})
         status, data_dirs = self.client.request("GET", f"/api/fs/list?{q_dirs}")
         self.assertEqual(status, 200)
@@ -531,7 +769,7 @@ class UiAppApiAndStateTest(unittest.TestCase):
         self.assertTrue(isinstance(data_dirs["roots"], list))
         self.assertEqual(
             [(e["name"], e["is_dir"]) for e in data_dirs["entries"]],
-            [("alpha", True), ("zeta", True)],
+            [("alpha", True), ("BDMV", True), ("zeta", True)],
         )
 
         q_files = urllib.parse.urlencode({"path": str(browse_root), "include_files": "1"})
@@ -541,6 +779,7 @@ class UiAppApiAndStateTest(unittest.TestCase):
             [(e["name"], e["is_dir"]) for e in data_files["entries"]],
             [
                 ("alpha", True),
+                ("BDMV", True),
                 ("zeta", True),
                 ("movie.mkv", False),
                 ("subs.ass", False),
@@ -559,7 +798,7 @@ class UiAppApiAndStateTest(unittest.TestCase):
         status_missing, _ = self.client.request("GET", f"/api/fs/list?{q_missing}")
         self.assertEqual(status_missing, 404)
 
-        # Verify POSIX root system directory filtering.
+        # Verify POSIX root system directory filtering and /media before /output root priority.
         fake_entries = [
             SimpleNamespace(name="proc", path="/proc", is_dir=lambda: True, is_file=lambda: False),
             SimpleNamespace(name="etc", path="/etc", is_dir=lambda: True, is_file=lambda: False),
@@ -610,17 +849,26 @@ class UiAppApiAndStateTest(unittest.TestCase):
             patch("mkv_hub.ui_app.server.os.scandir", return_value=_FakeScanCtx()),
         ):
             posix_res = list_filesystem("/", include_files=True)
+            out_mode_res = list_filesystem(None, mode="output")
         self.assertEqual([e["name"] for e in posix_res["entries"]], ["data", "media"])
+        self.assertEqual(posix_res["roots"][0]["name"], "media")
+        self.assertEqual(out_mode_res["current_path"], "/output")
 
         # Preferred input_dir via settings becomes default browse dir and first root.
         status, _ = self.client.request(
-            "POST", "/api/settings", {"input_dir": str(browse_root)}
+            "POST",
+            "/api/settings",
+            {"input_dir": str(browse_root), "output_dir": str(self.out_dir)},
         )
         self.assertEqual(status, 200)
         status, pref_res = self.client.request("GET", "/api/fs/list")
         self.assertEqual(status, 200)
         self.assertEqual(pref_res["current_path"], str(browse_root.resolve()))
         self.assertEqual(pref_res["roots"][0]["path"], str(browse_root.resolve()))
+
+        status_out, out_res = self.client.request("GET", "/api/fs/list?mode=output")
+        self.assertEqual(status_out, 200)
+        self.assertEqual(out_res["current_path"], str(self.out_dir.resolve()))
 
     def test_auth_lifecycle_setup_login_cookie_and_app_password(self) -> None:
         hashed = hash_password("pass123")
@@ -659,18 +907,15 @@ class UiAppApiAndStateTest(unittest.TestCase):
                 exc.close()
                 return exc.code, (json.loads(body) if body else {}), hdrs
 
-        # Initial status: no password configured, setup pending.
         st, auth_status, _ = req("GET", "/api/auth/status", opener=plain_opener)
         self.assertEqual(st, 200)
         self.assertFalse(auth_status["auth_required"])
         self.assertTrue(auth_status["authenticated"])
         self.assertTrue(auth_status["setup_pending"])
 
-        # Empty password without skip is rejected.
         st, _, _ = req("POST", "/api/auth/setup", {"password": "", "skip": False})
         self.assertEqual(st, 400)
 
-        # Setup password sets cookie and enables auth.
         st, setup_res, setup_hdrs = req(
             "POST", "/api/auth/setup", {"password": "secret", "skip": False}
         )
@@ -679,7 +924,6 @@ class UiAppApiAndStateTest(unittest.TestCase):
         self.assertIn("mkv_hub_session=", setup_hdrs.get("set-cookie", ""))
         self.assertIn("HttpOnly", setup_hdrs.get("set-cookie", ""))
 
-        # Unauthenticated requests to protected APIs fail with 401.
         for method, path, body in (
             ("GET", "/api/state", None),
             ("GET", "/api/settings", None),
@@ -689,19 +933,16 @@ class UiAppApiAndStateTest(unittest.TestCase):
             self.assertEqual(st_u, 401)
             self.assertTrue(err_u.get("auth_required"))
 
-        # Static assets and health remain accessible.
         st_html, _ = self.client.get_raw("/")
         self.assertEqual(st_html, 200)
         st_h, _, _ = req("GET", "/api/health", opener=plain_opener)
         self.assertEqual(st_h, 200)
 
-        # Wrong password login returns 401.
         st_bad, _, _ = req(
             "POST", "/api/auth/login", {"password": "wrong"}, opener=plain_opener
         )
         self.assertEqual(st_bad, 401)
 
-        # Valid cookie accesses state without exposing password_hash.
         st_state, state_res, _ = req("GET", "/api/state")
         self.assertEqual(st_state, 200)
         self.assertNotIn("password_hash", state_res["settings"])
@@ -709,7 +950,6 @@ class UiAppApiAndStateTest(unittest.TestCase):
         self.assertTrue(state_res["auth"]["authenticated"])
         self.assertFalse(state_res["auth"]["setup_pending"])
 
-        # Save old cookie value, then change password via /api/settings -> invalidates old cookie.
         old_cookie = f"mkv_hub_session={next(c.value for c in jar if c.name == 'mkv_hub_session')}"
         st_pw, pw_state, _ = req("POST", "/api/settings", {"password": "new_secret"})
         self.assertEqual(st_pw, 200)
@@ -725,12 +965,10 @@ class UiAppApiAndStateTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 401)
         ctx.exception.close()
 
-        # Logout clears cookie.
         st_out, _, out_hdrs = req("POST", "/api/auth/logout", {})
         self.assertEqual(st_out, 200)
         self.assertIn("Max-Age=0", out_hdrs.get("set-cookie", ""))
 
-        # Re-login with new password and clear password.
         st_in, _, _ = req("POST", "/api/auth/login", {"password": "new_secret"})
         self.assertEqual(st_in, 200)
         st_clr, clr_state, _ = req("POST", "/api/settings", {"clear_password": True})
@@ -738,7 +976,6 @@ class UiAppApiAndStateTest(unittest.TestCase):
         self.assertFalse(clr_state["auth"]["auth_required"])
         self.assertFalse(clr_state["auth"]["setup_pending"])
 
-        # APP_PASSWORD env fallback on fresh service, overridden once cleared.
         with patch.dict(os.environ, {"APP_PASSWORD": "env_secret", "SESSION_COOKIE_SECURE": "1"}):
             env_service = AppService(
                 backend=self.backend,
@@ -757,7 +994,7 @@ class UiAppApiAndStateTest(unittest.TestCase):
             finally:
                 env_service.shutdown()
 
-    def test_bdinfo_track_order_preset_drop_compat_and_makemkv_key(self) -> None:
+    def test_bdinfo_track_order_drop_compat_and_makemkv_key(self) -> None:
         status, state = self.client.request(
             "POST", "/api/import", {"paths": [str(self.media_dir)]}
         )
@@ -803,24 +1040,16 @@ class UiAppApiAndStateTest(unittest.TestCase):
             reversed_keys,
         )
 
-        # Preset with drop_compat_audio=False.
+        # Settings toggle drop_compat_audio=False persists cleanly.
         status, state = self.client.request(
             "POST",
-            "/api/presets",
-            {
-                "name": "保留兼容",
-                "drop_compat_audio": False,
-                "output_dir": str(self.out_dir),
-            },
+            "/api/settings",
+            {"drop_compat_audio": False, "output_dir": str(self.out_dir)},
         )
         self.assertEqual(status, 200)
-        created = next(p for p in state["presets"] if p["name"] == "保留兼容")
-        self.assertFalse(created["drop_compat_audio"])
-        self.assertEqual(created["default_priority_key"], "双语优先")
+        self.assertFalse(state["settings"]["drop_compat_audio"])
 
-        # MakeMKV key lifecycle: state omits raw key/source/masked, invalid unlock or
-        # direct passcode returns 400, builtin unlock -> builtin, blank settings save
-        # preserves key & source, manual M-... key -> registered, and refreshed T-... -> beta.
+        # MakeMKV key lifecycle: zero-leak, invalid unlock/key -> 400, builtin -> registered -> beta.
         status, init_state = self.client.request("GET", "/api/state")
         self.assertEqual(status, 200)
         self.assertNotIn("makemkv_key", init_state["settings"])
@@ -851,7 +1080,6 @@ class UiAppApiAndStateTest(unittest.TestCase):
                 "M-BuiltinMockPermanentKey1234" if p == "secret-pass" else None
             ),
         ):
-            # Direct set mode must reject unlock passcodes!
             status_set_pass, _ = self.client.request(
                 "POST", "/api/makemkv/key", {"action": "set", "key": "secret-pass"}
             )
@@ -874,7 +1102,6 @@ class UiAppApiAndStateTest(unittest.TestCase):
         conf_text = (self.root / "settings.conf").read_text(encoding="utf-8")
         self.assertIn("M-BuiltinMockPermanentKey1234", conf_text)
 
-        # Saving settings with blank makemkv_key preserves existing key & source.
         status, saved_blank = self.client.request(
             "POST", "/api/settings", {"makemkv_key": "", "concurrency": 2}
         )
@@ -886,7 +1113,6 @@ class UiAppApiAndStateTest(unittest.TestCase):
         self.assertEqual(saved_blank["makemkv_key_kind"], "builtin")
         self.assertEqual(saved_blank["settings"]["concurrency"], 2)
 
-        # Manual M-... key via action="set".
         status, mk_res = self.client.request(
             "POST",
             "/api/makemkv/key",
@@ -904,14 +1130,12 @@ class UiAppApiAndStateTest(unittest.TestCase):
         conf_text = (self.root / "settings.conf").read_text(encoding="utf-8")
         self.assertIn("M-ManualKey123456789012345", conf_text)
 
-        # Blank settings save preserves registered source too.
         status, saved_reg = self.client.request(
             "POST", "/api/settings", {"makemkv_key": ""}
         )
         self.assertEqual(status, 200)
         self.assertEqual(saved_reg["makemkv_key_kind"], "registered")
 
-        # Refreshed T-... beta key.
         with patch(
             "mkv_hub.ui_app.state.refresh_makemkv_beta_key",
             return_value="T-RefreshedKey123456789012",
@@ -929,7 +1153,6 @@ class UiAppApiAndStateTest(unittest.TestCase):
         self.assertTrue(mk_ref["state"]["makemkv_key_configured"])
         self.assertEqual(mk_ref["state"]["makemkv_key_kind"], "beta")
 
-        # GET /api/state omits makemkv_key, makemkv_key_source, and makemkv_key_masked.
         status, final_state = self.client.request("GET", "/api/state")
         self.assertEqual(status, 200)
         self.assertNotIn("makemkv_key", final_state)
@@ -938,6 +1161,34 @@ class UiAppApiAndStateTest(unittest.TestCase):
         self.assertNotIn("makemkv_key", final_state["settings"])
         self.assertNotIn("makemkv_key_source", final_state["settings"])
         self.assertNotIn("makemkv_key_masked", final_state["settings"])
+
+    def test_import_and_bdinfo_survive_probe_runtime_error(self) -> None:
+        with patch.object(
+            self.service._mux_core,
+            "probe_video",
+            side_effect=RuntimeError("encrypted BDMV container unreadable"),
+        ):
+            status, state = self.client.request(
+                "POST",
+                "/api/import",
+                {"paths": [str(self.media_dir)], "replace": True},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(len(state["groups"]), 1)
+            vid = state["groups"][0]["videos"][0]["id"]
+            self.assertIn(vid, state["plans_by_video"])
+
+            self.service._probes.clear()
+            status_bd, state_bd = self.client.request(
+                "POST",
+                "/api/episode/bdinfo",
+                {"video_id": vid, "raw_text": "Disc Title: Encrypted Disc Title\n"},
+            )
+            self.assertEqual(status_bd, 200)
+            self.assertEqual(
+                state_bd["plans_by_video"][vid]["output_filename"],
+                "Encrypted Disc Title.mkv",
+            )
 
 
 if __name__ == "__main__":

@@ -43,10 +43,11 @@ REQUIRED_CORE_LABELS: tuple[str, ...] = (
     "mkv-hub",
     "工作台",
     "队列",
-    "预设",
     "设置",
-    "导入",
-    "匹配",
+    "片源",
+    "刷新片源",
+    "选择目录",
+    "添加字幕",
     "清空",
     "预览",
     "开始",
@@ -58,7 +59,8 @@ REQUIRED_CORE_LABELS: tuple[str, ...] = (
     "访问密码",
     "BDInfo",
     "过滤兼容音轨",
-    "输入目录",
+    "检索目录",
+    "输出目录",
     "MakeMKV 密钥",
     "保存应用",
     "更新免费码",
@@ -92,7 +94,10 @@ class _VisibleTextExtractor(HTMLParser):
 
 
 def _extract_js_string_literals(js_text: str) -> list[str]:
-    literals = re.findall(r'"([^"\\]*(?:\\.[^"\\]*)*)"|\'([^\'\\]*(?:\\.[^\'\\]*)*)\'|`([^`\\]*(?:\\.[^`\\]*)*)`', js_text)
+    literals = re.findall(
+        r'"([^"\\]*(?:\\.[^"\\]*)*)"|\'([^\'\\]*(?:\\.[^\'\\]*)*)\'|`([^`\\]*(?:\\.[^`\\]*)*)`',
+        js_text,
+    )
     out: list[str] = []
     for groups in literals:
         val = next((g for g in groups if g), "")
@@ -100,7 +105,7 @@ def _extract_js_string_literals(js_text: str) -> list[str]:
             continue
         # Skip API routes, CSS/HTML fragments, browser event names, and property/id keys.
         if val == "DOMContentLoaded" or val.startswith(
-            ("/api/", "<", "<tr>", "btn-", "tab-", "chk-", "set-", "preset-")
+            ("/api/", "<", "<tr>", "btn-", "tab-", "chk-", "set-", "sum-")
         ):
             continue
         out.append(val)
@@ -124,6 +129,9 @@ class MinimalistCopyComplianceTest(unittest.TestCase):
                 combined,
                 f"Forbidden term found in UI visible copy: {term}",
             )
+
+        # Presets UI was removed in v0.4.0.
+        self.assertNotIn("预设", visible_html)
 
         # Disallow version advertising like v0.1.0 or v103.0 in visible UI copy.
         version_hits = re.findall(r"\bv\d+\.\d+(?:\.\d+)?\b", combined, re.IGNORECASE)

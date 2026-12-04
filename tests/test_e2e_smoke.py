@@ -81,7 +81,9 @@ class EndToEndSmokeTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        self.media_dir = self.root / "Anime"
+        self.library_dir = self.root / "MediaLib"
+        self.library_dir.mkdir()
+        self.media_dir = self.library_dir / "Anime"
         self.media_dir.mkdir()
         self.fonts_dir = self.media_dir / "Fonts"
         self.fonts_dir.mkdir()
@@ -226,21 +228,20 @@ class EndToEndSmokeTest(unittest.TestCase):
 
             status, init_state = _http_json(base_url, "GET", "/api/state")
             self.assertEqual(status, 200)
-            self.assertEqual(init_state["active_preset_id"], "default")
-            default_preset = next(
-                p for p in init_state["presets"] if p["id"] == "default"
+            self.assertNotIn("presets", init_state)
+            self.assertEqual(
+                init_state["settings"]["default_priority_key"], "双语优先"
             )
-            self.assertEqual(default_preset["name"], "双语优先")
-            self.assertEqual(default_preset["default_priority_key"], "双语优先")
+            self.assertIn("双语优先", init_state["priority_keys"])
 
             status, state = _http_json(
                 base_url,
                 "POST",
-                "/api/presets",
+                "/api/settings",
                 {
-                    "name": "E2E预设",
                     "default_priority_key": "简日优先",
                     "duplicate_policy": "rename",
+                    "input_dir": str(self.library_dir),
                     "output_dir": str(self.out_dir),
                     "keep_original_audio": True,
                     "keep_original_subs": False,
@@ -248,15 +249,23 @@ class EndToEndSmokeTest(unittest.TestCase):
                 },
             )
             self.assertEqual(status, 200)
-            preset_id = next(p["id"] for p in state["presets"] if p["name"] == "E2E预设")
+            self.assertEqual(state["settings"]["default_priority_key"], "简日优先")
 
-            status, _ = _http_json(
-                base_url, "POST", "/api/presets/select", {"preset_id": preset_id}
-            )
+            # Scan library_dir via /api/media/scan and verify Anime folder is discovered.
+            status, scan_state = _http_json(base_url, "POST", "/api/media/scan", {})
             self.assertEqual(status, 200)
+            self.assertTrue(
+                any(
+                    s["name"] == "Anime" and s["kind"] == "folder" and s["video_count"] == 2
+                    for s in scan_state["media_sources"]
+                )
+            )
 
             status, state = _http_json(
-                base_url, "POST", "/api/import", {"paths": [str(self.media_dir)]}
+                base_url,
+                "POST",
+                "/api/import",
+                {"paths": [str(self.media_dir)], "replace": True},
             )
             self.assertEqual(status, 200)
             self.assertEqual(len(state["groups"]), 1)
@@ -312,6 +321,7 @@ class EndToEndSmokeTest(unittest.TestCase):
 
             self.assertEqual(len(jobs), 2)
             self.assertTrue(all(j["status"] == "done" for j in jobs))
+            self.assertTrue(any(j["title"] == "E2E_EP01" for j in jobs))
             for job in jobs:
                 self.assertTrue(Path(job["output_path"]).is_file())
             self.assertTrue((self.out_dir / "E2E_EP01.mkv").is_file())
