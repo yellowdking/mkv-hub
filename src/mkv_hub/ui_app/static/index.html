@@ -229,15 +229,15 @@
                 <button type="button" id="btn-clear-password" class="btn danger">清除密码</button>
               </div>
             </label>
-            <label class="field full-span">
+            <div class="field full-span">
               <span>MakeMKV 密钥</span>
               <div class="input-row">
-                <input type="text" id="set-makemkv-key" class="input" placeholder="输入激活码或口令">
-                <button type="button" id="btn-apply-makemkv-key" class="btn">解锁/应用</button>
+                <input type="text" id="set-makemkv-key" class="input" autocomplete="off">
+                <button type="button" id="btn-apply-makemkv-key" class="btn">保存应用</button>
                 <button type="button" id="btn-refresh-makemkv-key" class="btn">更新免费码</button>
-                <span id="makemkv-key-badge" class="status-pill">未设置</span>
               </div>
-            </label>
+              <div id="makemkv-key-status" class="field-status">未设置</div>
+            </div>
           </div>
           <div class="form-actions">
             <button type="button" id="btn-save-settings" class="btn primary">保存</button>
@@ -325,6 +325,23 @@
         <button type="button" id="btn-auth-skip" class="btn hidden">跳过</button>
         <button type="button" id="btn-auth-save" class="btn primary hidden">保存</button>
         <button type="button" id="btn-auth-login" class="btn primary hidden">登录</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 启用内置码弹窗 -->
+  <div id="unlock-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span>启用内置码</span>
+      </div>
+      <div class="modal-body">
+        <input type="password" id="input-unlock-passcode" class="input" placeholder="输入口令" autocomplete="off">
+        <div id="unlock-error" class="badge danger hidden"></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" id="btn-unlock-cancel" class="btn">取消</button>
+        <button type="button" id="btn-unlock-confirm" class="btn primary">确认</button>
       </div>
     </div>
   </div>
