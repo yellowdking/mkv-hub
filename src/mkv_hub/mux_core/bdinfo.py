@@ -14,10 +14,14 @@ _BDINFO_LANG_MAP: dict[str, tuple[str, str]] = {
     "traditional chinese": ("zh-Hant", "繁体"),
     "chinese": ("chi", "简体"),
     "mandarin": ("zh-Hans", "简体"),
-    "cantonese": ("zh-Hant", "繁体"),
+    "cantonese": ("yue", "粤语"),
     "japanese": ("jpn", "日语"),
     "english": ("eng", "英语"),
     "korean": ("kor", "韩语"),
+    "spanish": ("spa", "西班牙语"),
+    "french": ("fra", "法语"),
+    "german": ("deu", "德语"),
+    "russian": ("rus", "俄语"),
     "undetermined": ("und", "未知"),
 }
 
@@ -71,10 +75,15 @@ def _map_bdinfo_language(raw_lang: str, description: str = "") -> str:
     lang_clean = raw_lang.strip()
     desc_low = description.lower()
     key = lang_clean.lower()
+    lookup_key = key
+    if lookup_key not in _BDINFO_LANG_MAP and "(" in lookup_key:
+        base_key = lookup_key.split("(", 1)[0].strip()
+        if base_key in _BDINFO_LANG_MAP:
+            lookup_key = base_key
 
-    if key in _BDINFO_LANG_MAP:
-        iso, default_label = _BDINFO_LANG_MAP[key]
-        if key == "chinese":
+    if lookup_key in _BDINFO_LANG_MAP:
+        iso, default_label = _BDINFO_LANG_MAP[lookup_key]
+        if lookup_key == "chinese":
             if any(tok in desc_low for tok in ("traditional", "hant", "cht", "big5", "繁")):
                 return "繁体"
             if any(tok in desc_low for tok in ("simplified", "hans", "chs", "简")):
@@ -200,7 +209,7 @@ def _parse_subtitle_line(line: str) -> BDInfoTrack | None:
     description = " / ".join(desc_parts)
     is_forced = "forced" in description.lower() or "forced" in language.lower()
     lang_label = _map_bdinfo_language(language, description)
-    track_name = description.strip() or (lang_label if lang_label != "未知" else "")
+    track_name = description.strip()
 
     return BDInfoTrack(
         codec=codec,

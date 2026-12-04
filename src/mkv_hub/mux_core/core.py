@@ -69,6 +69,12 @@ def _resolve_language_codes(
     if language_label in LANGUAGE_MAPPINGS:
         if language_label == "未知" and fallback_bcp47 not in ("", "und"):
             return fallback_bcp47, fallback_iso or fallback_bcp47
+        if language_label == "双语":
+            fb_low = (fallback_bcp47 or "").strip().lower().replace("_", "-")
+            if fb_low == "zh-hant" or fb_low.startswith("zh-hant-"):
+                return ("zh-Hant", "chi")
+            if fb_low == "zh-hans" or fb_low.startswith("zh-hans-"):
+                return ("zh-Hans", "chi")
         return LANGUAGE_MAPPINGS[language_label]
     return fallback_bcp47 or "und", fallback_iso or "und"
 
@@ -242,6 +248,58 @@ def _resolve_fonts_fallback(
     return attached, missing
 
 
+def _normalize_primary_track_flags(
+    tracks: list[PlannedTrack],
+    track_type: str,
+    track_overrides: dict[str, TrackOverride],
+) -> None:
+    """Enforce single-default invariant (and fallback default on stream #1) for video/audio."""
+    typed_tracks = [t for t in tracks if t.track_type == track_type]
+    for track in typed_tracks:
+        if not track.enabled:
+            track.is_default = False
+
+    enabled_typed = [t for t in typed_tracks if t.enabled]
+    if not enabled_typed:
+        return
+
+    explicit_defaults = [
+        t
+        for t in enabled_typed
+        if (ovr := track_overrides.get(t.track_key)) is not None
+        and ovr.is_default is True
+    ]
+    if explicit_defaults:
+        winner_key = explicit_defaults[0].track_key
+        for t in enabled_typed:
+            t.is_default = t.track_key == winner_key
+        return
+
+    unblocked = [
+        t
+        for t in enabled_typed
+        if not (
+            (ovr := track_overrides.get(t.track_key)) is not None
+            and ovr.is_default is False
+        )
+    ]
+    unblocked_keys = {t.track_key for t in unblocked}
+    for t in enabled_typed:
+        if t.track_key not in unblocked_keys:
+            t.is_default = False
+    if not unblocked:
+        return
+
+    existing_defaults = [t for t in unblocked if t.is_default]
+    winner_key = (
+        existing_defaults[0].track_key
+        if existing_defaults
+        else unblocked[0].track_key
+    )
+    for t in unblocked:
+        t.is_default = t.track_key == winner_key
+
+
 def _normalize_subtitle_flags(
     tracks: list[PlannedTrack],
     default_priority_key: str,
@@ -296,6 +354,22 @@ def _normalize_subtitle_flags(
         default_priority_key,
         DEFAULT_PRIORITY_PRESETS[DEFAULT_PRIORITY_KEY],
     )
+
+    if not priority_order:
+        candidates = [
+            t
+            for t in enabled_subs
+            if not _is_effects(t) and _default_not_blocked(t)
+        ]
+        if candidates:
+            existing_def = [t for t in candidates if t.is_default]
+            winner = existing_def[0] if existing_def else candidates[0]
+            for t in enabled_subs:
+                t.is_default = t.track_key == winner.track_key
+        else:
+            for t in enabled_subs:
+                t.is_default = False
+        return
 
     def _emb_rank(idx_track: tuple[int, PlannedTrack]) -> tuple[int, int, int]:
         idx, track = idx_track
@@ -517,7 +591,7 @@ class MuxCore:
             track_name = (
                 t_ovr.track_name
                 if t_ovr and t_ovr.track_name is not None
-                else emb.track_name
+                else ""
             )
             is_default = (
                 t_ovr.is_default
@@ -678,13 +752,17 @@ class MuxCore:
                     ),
                 )
             ]
-        else:
+        elif preset.default_priority_key != "原样保留":
             ext_indices = [i for i, t in enumerate(tracks) if t.source == "external"]
             if len(ext_indices) > 1:
                 ext_tracks = [tracks[i] for i in ext_indices]
                 ext_tracks.sort(key=lambda t: 0 if t.is_default else 1)
                 for idx, t in zip(ext_indices, ext_tracks):
                     tracks[idx] = t
+
+        # 3c. Enforce primary default flag on video and audio streams (including MPLS/TS).
+        _normalize_primary_track_flags(tracks, "video", track_overrides)
+        _normalize_primary_track_flags(tracks, "audio", track_overrides)
 
         output_filename = _format_output_filename(
             video, preset, override, probe=probe, tracks=tracks
@@ -831,6 +909,8 @@ class MuxCore:
                     effects_keys.add(cloned.track_key)
                 new_tracks.append(cloned)
 
+            _normalize_primary_track_flags(new_tracks, "video", track_overrides)
+            _normalize_primary_track_flags(new_tracks, "audio", track_overrides)
             _normalize_default_after_sync(new_tracks, effects_keys, track_overrides)
 
             has_enabled_ass = any(

@@ -10,18 +10,23 @@ from mkv_hub.contracts import EpisodeKey, MediaKind
 
 # Language / track suffixes often placed before the file extension or in brackets.
 _FILENAME_LANG_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"(?<![a-z0-9])(scjp|chs[_&+\-]?jpn?|sc[_&+\-]?jpn?|cn[_&+\-]?jpn?|chsjp|jpsc|gb[_&+\-]?jp|简日|簡日|中日)(?![a-z0-9])", re.I), "简日"),
-    (re.compile(r"(?<![a-z0-9])(tcjp|cht[_&+\-]?jpn?|tc[_&+\-]?jpn?|chtjp|jptc|big5[_&+\-]?jp|繁日)(?![a-z0-9])", re.I), "繁日"),
-    (re.compile(r"(?<![a-z0-9])(scen|chs[_&+\-]?eng?|sc[_&+\-]?eng?|cn[_&+\-]?eng?|简英|簡英|中英)(?![a-z0-9])", re.I), "简英"),
-    (re.compile(r"(?<![a-z0-9])(tcen|cht[_&+\-]?eng?|tc[_&+\-]?eng?|繁英)(?![a-z0-9])", re.I), "繁英"),
-    (re.compile(r"(?<![a-z0-9])(中韩|中韓|简韩|簡韓|繁韩|繁韓|chs[_&+\-]?kor?|cht[_&+\-]?kor?|sc[_&+\-]?kor?|tc[_&+\-]?kor?)(?![a-z0-9])", re.I), "双语"),
+    (re.compile(r"(?<![a-z0-9])(scjp|chs[._&+\-]?jpn?|sc[._&+\-]?jpn?|cn[._&+\-]?jpn?|chsjp|jpsc|gb[._&+\-]?jp|简日|簡日|中日)(?![a-z0-9])", re.I), "双语"),
+    (re.compile(r"(?<![a-z0-9])(tcjp|cht[._&+\-]?jpn?|tc[._&+\-]?jpn?|chtjp|jptc|big5[._&+\-]?jp|繁日)(?![a-z0-9])", re.I), "双语"),
+    (re.compile(r"(?<![a-z0-9])(scen|chs[._&+\-]?eng?|sc[._&+\-]?eng?|cn[._&+\-]?eng?|简英|簡英|中英)(?![a-z0-9])", re.I), "双语"),
+    (re.compile(r"(?<![a-z0-9])(tcen|cht[._&+\-]?eng?|tc[._&+\-]?eng?|繁英)(?![a-z0-9])", re.I), "双语"),
+    (re.compile(r"(?<![a-z0-9])(中韩|中韓|简韩|簡韓|繁韩|繁韓|chs[._&+\-]?kor?|cht[._&+\-]?kor?|sc[._&+\-]?kor?|tc[._&+\-]?kor?)(?![a-z0-9])", re.I), "双语"),
+    (re.compile(r"(?<![a-z0-9])(bilingual|dual|双语|雙語)(?![a-z0-9])", re.I), "双语"),
+    (re.compile(r"(?<![a-z0-9])(cantonese|yue|粤语|粵語)(?![a-z0-9])", re.I), "粤语"),
     (re.compile(r"(?<![a-z0-9])(zh[-_]?hans|chs|sc|gb|gbk|simp|simplified|简体|简中|簡體)(?![a-z0-9])", re.I), "简体"),
     (re.compile(r"(?<![a-z0-9])(zh[-_]?hant|cht|tc|big5|trad|traditional|繁体|繁體|繁中)(?![a-z0-9])", re.I), "繁体"),
     (re.compile(r"(?<![a-z0-9])(jpn|jap|ja|jp|japanese|日语|日語|日文|日字)(?![a-z0-9])", re.I), "日语"),
     (re.compile(r"(?<![a-z0-9])(eng|en|english|英语|英語|英文)(?![a-z0-9])", re.I), "英语"),
     (re.compile(r"(?<![a-z0-9])(kor|ko|korean|韩语|韓語|韩文|韓文)(?![a-z0-9])", re.I), "韩语"),
+    (re.compile(r"(?<![a-z0-9])(spanish|spa|esp|西班牙语|西班牙語|西语|西語)(?![a-z0-9])", re.I), "西班牙语"),
+    (re.compile(r"(?<![a-z0-9])(french|fra|fre|法语|法語|法文)(?![a-z0-9])", re.I), "法语"),
+    (re.compile(r"(?<![a-z0-9])(german|deu|ger|德语|德語|德文)(?![a-z0-9])", re.I), "德语"),
+    (re.compile(r"(?<![a-z0-9])(russian|rus|俄语|俄語|俄文)(?![a-z0-9])", re.I), "俄语"),
     (re.compile(r"(?<![a-z0-9])(signs?(?:[_\-\s]*&?[_\-\s]*songs?)?|sfx|fx|effects?|屏幕字|特效)(?![a-z0-9])", re.I), "特效"),
-    (re.compile(r"(?<![a-z0-9])(bilingual|dual|双语|雙語)(?![a-z0-9])", re.I), "双语"),
 ]
 
 # CRC32 hex tags like [A1B2C3D4] or (A1B2C3D4)

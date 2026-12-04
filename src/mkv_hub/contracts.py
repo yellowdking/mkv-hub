@@ -24,15 +24,16 @@ JobStatus = Literal["waiting", "running", "done", "failed", "cancelled"]
 
 LANGUAGE_LABELS: tuple[str, ...] = (
     "双语",
-    "简英",
-    "繁英",
-    "简日",
-    "繁日",
     "简体",
     "繁体",
     "英语",
     "日语",
     "韩语",
+    "粤语",
+    "西班牙语",
+    "法语",
+    "德语",
+    "俄语",
     "特效",
     "未知",
 )
@@ -40,107 +41,70 @@ LANGUAGE_LABELS: tuple[str, ...] = (
 # Maps minimalist UI language label -> (BCP-47, ISO-639-2).
 LANGUAGE_MAPPINGS: dict[str, tuple[str, str]] = {
     "双语": ("zh", "chi"),
-    "简英": ("zh-Hans", "chi"),
-    "繁英": ("zh-Hant", "chi"),
-    "简日": ("zh-Hans", "chi"),
-    "繁日": ("zh-Hant", "chi"),
     "简体": ("zh-Hans", "chi"),
     "繁体": ("zh-Hant", "chi"),
     "英语": ("en", "eng"),
     "日语": ("ja", "jpn"),
     "韩语": ("ko", "kor"),
+    "粤语": ("yue", "chi"),
+    "西班牙语": ("es", "spa"),
+    "法语": ("fr", "fra"),
+    "德语": ("de", "deu"),
+    "俄语": ("ru", "rus"),
     "特效": ("und", "und"),
     "未知": ("und", "und"),
 }
 
-BILINGUAL_LABELS: frozenset[str] = frozenset({"双语", "简英", "繁英", "简日", "繁日"})
+BILINGUAL_LABELS: frozenset[str] = frozenset({"双语"})
 DEFAULT_PRIORITY_KEY = "双语优先"
 
 DEFAULT_PRIORITY_PRESETS: dict[str, list[str]] = {
     "双语优先": [
         "双语",
-        "简英",
-        "简日",
-        "繁英",
-        "繁日",
         "简体",
         "繁体",
+        "粤语",
         "英语",
         "日语",
         "韩语",
+        "西班牙语",
+        "法语",
+        "德语",
+        "俄语",
         "特效",
         "未知",
     ],
     "简体优先": [
         "简体",
-        "简英",
-        "简日",
         "双语",
         "繁体",
-        "繁英",
-        "繁日",
-        "日语",
+        "粤语",
         "英语",
+        "日语",
         "韩语",
+        "西班牙语",
+        "法语",
+        "德语",
+        "俄语",
         "特效",
         "未知",
     ],
     "繁体优先": [
         "繁体",
-        "繁英",
-        "繁日",
         "双语",
         "简体",
-        "简英",
-        "简日",
-        "日语",
-        "英语",
-        "韩语",
-        "特效",
-        "未知",
-    ],
-    "简英优先": [
-        "简英",
-        "双语",
-        "简体",
-        "繁英",
-        "简日",
-        "繁日",
-        "繁体",
+        "粤语",
         "英语",
         "日语",
         "韩语",
+        "西班牙语",
+        "法语",
+        "德语",
+        "俄语",
         "特效",
         "未知",
     ],
-    "简日优先": [
-        "简日",
-        "简体",
-        "简英",
-        "繁日",
-        "繁体",
-        "繁英",
-        "双语",
-        "日语",
-        "英语",
-        "韩语",
-        "特效",
-        "未知",
-    ],
-    "繁日优先": [
-        "繁日",
-        "繁体",
-        "繁英",
-        "简日",
-        "简体",
-        "简英",
-        "双语",
-        "日语",
-        "英语",
-        "韩语",
-        "特效",
-        "未知",
-    ],
+    "原样保留": [],
 }
 
 SUBTITLE_FORMAT_PRIORITY: tuple[str, ...] = (
@@ -423,13 +387,13 @@ class MuxPreset:
     id: str
     name: str
     keep_original_audio: bool = True
-    keep_original_subs: bool = False
-    attach_fonts: bool = True
+    keep_original_subs: bool = True
+    attach_fonts: bool = False
     default_priority_key: str = "双语优先"
     duplicate_policy: DuplicatePolicy = "rename"
     output_dir: str = ""
     filename_template: str = "{name}"
-    drop_compat_audio: bool = True
+    drop_compat_audio: bool = False
 
 
 @dataclass(slots=True)
@@ -449,9 +413,9 @@ class AppSettings:
     makemkv_key_source: str = ""
     default_priority_key: str = "双语优先"
     keep_original_audio: bool = True
-    keep_original_subs: bool = False
-    attach_fonts: bool = True
-    drop_compat_audio: bool = True
+    keep_original_subs: bool = True
+    attach_fonts: bool = False
+    drop_compat_audio: bool = False
 
 
 @dataclass(slots=True)

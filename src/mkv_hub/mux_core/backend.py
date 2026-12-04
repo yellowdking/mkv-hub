@@ -165,6 +165,10 @@ def detect_tools(settings: AppSettings | None = None) -> ToolStatus:
     )
 
 
+_SIMP_HINT_RE = re.compile(r"(?<![a-z0-9])(chs|gb|sc|simplified|hans)(?![a-z0-9])", re.I)
+_TRAD_HINT_RE = re.compile(r"(?<![a-z0-9])(cht|big5|tc|traditional|hant)(?![a-z0-9])", re.I)
+
+
 def map_language_label(
     language: str,
     language_ietf: str = "",
@@ -172,20 +176,25 @@ def map_language_label(
 ) -> str:
     """Map container language tags and track name hints to minimalist UI labels."""
     name_low = track_name.lower()
-    if "简日" in track_name or ("简" in track_name and "日" in track_name):
-        return "简日"
-    if "繁日" in track_name or ("繁" in track_name and "日" in track_name):
-        return "繁日"
-    if "简英" in track_name or ("简" in track_name and "英" in track_name):
-        return "简英"
-    if "繁英" in track_name or ("繁" in track_name and "英" in track_name):
-        return "繁英"
-    if "中日" in track_name:
-        return "简日"
-    if "中英" in track_name:
-        return "简英"
     if (
-        any(k in track_name for k in ("中韩", "简韩", "繁韩", "双语"))
+        any(
+            k in track_name
+            for k in (
+                "简日",
+                "繁日",
+                "简英",
+                "繁英",
+                "中日",
+                "中英",
+                "中韩",
+                "简韩",
+                "繁韩",
+                "双语",
+                "雙語",
+            )
+        )
+        or ("简" in track_name and ("日" in track_name or "英" in track_name))
+        or ("繁" in track_name and ("日" in track_name or "英" in track_name))
         or "bilingual" in name_low
     ):
         return "双语"
@@ -193,19 +202,19 @@ def map_language_label(
         k in name_low for k in ("signs", "songs", "oped", "effects")
     ):
         return "特效"
-    if any(k in track_name for k in ("简体", "简中")) or any(
-        token in name_low for token in ("chs", "gb", "sc")
-    ):
+    if any(k in track_name for k in ("粤语", "粵語")) or "cantonese" in name_low:
+        return "粤语"
+    if any(k in track_name for k in ("简体", "简中")) or _SIMP_HINT_RE.search(name_low):
         return "简体"
-    if any(k in track_name for k in ("繁体", "繁中")) or any(
-        token in name_low for token in ("cht", "big5", "tc")
-    ):
+    if any(k in track_name for k in ("繁体", "繁中")) or _TRAD_HINT_RE.search(name_low):
         return "繁体"
 
     for raw in (language_ietf, language):
         code = (raw or "").strip().lower().replace("_", "-")
         if not code or code == "und":
             continue
+        if code in {"yue", "zh-yue"} or code.startswith("yue-"):
+            return "粤语"
         if code in {"zh-hans", "zh-cn", "zh-sg", "chs", "sc"} or code.startswith(
             "zh-hans-"
         ):
@@ -222,6 +231,14 @@ def map_language_label(
             return "英语"
         if code in {"ko", "kor"} or code.startswith("ko-"):
             return "韩语"
+        if code in {"es", "spa"} or code.startswith("es-"):
+            return "西班牙语"
+        if code in {"fr", "fra", "fre"} or code.startswith("fr-"):
+            return "法语"
+        if code in {"de", "deu", "ger"} or code.startswith("de-"):
+            return "德语"
+        if code in {"ru", "rus"} or code.startswith("ru-"):
+            return "俄语"
 
     return "未知"
 

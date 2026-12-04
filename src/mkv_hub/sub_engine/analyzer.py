@@ -182,6 +182,28 @@ _IDX_LANG_RE = re.compile(r"^\s*id\s*:\s*([a-zA-Z_-]+)", re.M)
 _SIGN_STYLE_RE = re.compile(r"(?:sign|title|op|ed|lyric|karaoke|fx|sfx|screen|staff|note|特效|屏幕|歌词)", re.I)
 
 _CHINESE_FAMILY = frozenset({"zh-Hans", "zh-Hant", "zh"})
+_TRAD_STEM_RE = re.compile(
+    r"(?<![a-z0-9])(zh[-_]?hant|hant|cht|tc|tcjp|tcen|chtjp|jptc|big5)(?![a-z0-9])",
+    re.I,
+)
+
+
+def _has_trad_stem_hint(stem: str) -> bool:
+    if not stem:
+        return False
+    return bool(_TRAD_STEM_RE.search(stem)) or ("繁" in stem) or ("雙" in stem)
+
+
+def _resolve_bilingual_codes(
+    doc_simp: int,
+    doc_trad: int,
+    raw_stem: str,
+) -> tuple[str, str]:
+    if doc_trad > doc_simp or (
+        doc_simp <= doc_trad and _has_trad_stem_hint(raw_stem)
+    ):
+        return ("zh-Hant", "chi")
+    return ("zh-Hans", "chi")
 
 
 class _DialogueEvent:
@@ -419,22 +441,7 @@ def _combine_bilingual_label(
     doc_trad: int,
     filename_hint: str | None,
 ) -> str:
-    pair = {lang_a, lang_b}
-    # Resolve Chinese script preference
-    if doc_simp > doc_trad:
-        zh_script = "zh-Hans"
-    elif doc_trad > doc_simp:
-        zh_script = "zh-Hant"
-    elif filename_hint in ("繁体", "繁日", "繁英"):
-        zh_script = "zh-Hant"
-    else:
-        zh_script = "zh-Hans"
-
-    has_zh = bool(pair & _CHINESE_FAMILY)
-    if has_zh and "ja" in pair:
-        return "繁日" if zh_script == "zh-Hant" else "简日"
-    if has_zh and "en" in pair:
-        return "繁英" if zh_script == "zh-Hant" else "简英"
+    _ = (lang_a, lang_b, doc_simp, doc_trad, filename_hint)
     return "双语"
 
 
@@ -442,15 +449,17 @@ def _analyze_events(
     events: list[_DialogueEvent],
     ext: str,
     filename_hint: str | None,
-) -> tuple[str, bool, bool, list[str]]:
-    """Return (language_label, is_bilingual, is_effects_only, warnings)."""
+    raw_stem: str = "",
+) -> tuple[str, bool, bool, list[str], dict[str, int]]:
+    """Return (language_label, is_bilingual, is_effects_only, warnings, doc_stats)."""
     warnings: list[str] = []
+    empty_stats = {"kana": 0, "hangul": 0, "cjk": 0, "simp": 0, "trad": 0, "latin": 0}
     non_empty_events = [ev for ev in events if ev.sub_lines]
 
     # 1. Effects-only check
     if ext in (".ass", ".ssa") and len(events) > 0:
         if len(non_empty_events) == 0:
-            return "特效", False, True, warnings
+            return "特效", False, True, warnings, empty_stats
         fx_count = sum(1 for ev in non_empty_events if ev.has_fx_tags)
         sign_style_count = sum(1 for ev in non_empty_events if _SIGN_STYLE_RE.search(ev.style))
         fx_or_sign_count = sum(
@@ -461,7 +470,7 @@ def _analyze_events(
         if filename_hint == "特效" and (
             len(non_empty_events) <= 80 or (fx_or_sign_count / len(non_empty_events)) >= 0.45
         ):
-            return "特效", False, True, warnings
+            return "特效", False, True, warnings, empty_stats
 
         if (
             len(non_empty_events) <= 60
@@ -469,10 +478,11 @@ def _analyze_events(
             and avg_len <= 20
             and (fx_count > 0 or sign_style_count > 0)
         ):
-            return "特效", False, True, warnings
+            return "特效", False, True, warnings, empty_stats
 
     if not non_empty_events:
-        return filename_hint or "未知", False, False, warnings
+        lbl = filename_hint or "未知"
+        return lbl, (lbl == "双语"), False, warnings, empty_stats
 
     # Document-wide character stats
     full_doc = "\n".join(line for ev in non_empty_events for line in ev.sub_lines)
@@ -574,21 +584,27 @@ def _analyze_events(
         )
     else:
         is_bilingual = False
-        content_label = _classify_monolingual(doc_stats, filename_hint)
+        content_label = _classify_monolingual(doc_stats, filename_hint, raw_stem)
 
     # Filename hint + content fusion
     final_label = content_label
     if content_label == "未知" and filename_hint:
         final_label = filename_hint
+        if final_label == "双语":
+            is_bilingual = True
     elif filename_hint and content_label != "未知":
         if _labels_conflict(filename_hint, content_label):
             warnings.append(f"语言标签与内容不一致: 文件名={filename_hint}, 内容={content_label}")
             final_label = content_label
 
-    return final_label, is_bilingual, False, warnings
+    return final_label, is_bilingual, False, warnings, doc_stats
 
 
-def _classify_monolingual(doc_stats: dict[str, int], filename_hint: str | None) -> str:
+def _classify_monolingual(
+    doc_stats: dict[str, int],
+    filename_hint: str | None,
+    raw_stem: str = "",
+) -> str:
     kana = doc_stats["kana"]
     hangul = doc_stats["hangul"]
     cjk = doc_stats["cjk"]
@@ -605,13 +621,14 @@ def _classify_monolingual(doc_stats: dict[str, int], filename_hint: str | None) 
             return "简体"
         if trad > simp:
             return "繁体"
-        # Purely shared Hanzi with zero differential chars -> use filename hint if Chinese
-        if filename_hint in ("简体", "简日", "简英"):
-            return "简体"
-        if filename_hint in ("繁体", "繁日", "繁英"):
+        if filename_hint == "粤语":
+            return "粤语"
+        if filename_hint == "繁体" or _has_trad_stem_hint(raw_stem):
             return "繁体"
         return "简体"
     if latin >= 3:
+        if filename_hint in ("西班牙语", "法语", "德语", "俄语"):
+            return filename_hint
         return "英语"
     return "未知"
 
@@ -619,13 +636,15 @@ def _classify_monolingual(doc_stats: dict[str, int], filename_hint: str | None) 
 def _labels_conflict(hint: str, content: str) -> bool:
     if hint == content:
         return False
-    # Treat "双语" hint as compatible with specific bilingual labels like 简日/繁日/简英/繁英
-    if hint == "双语" and content in ("简日", "繁日", "简英", "繁英", "双语"):
-        return False
     return True
 
 
-def _analyze_idx(raw: bytes, encoding: str, filename_hint: str | None) -> tuple[str, list[str]]:
+def _analyze_idx(
+    raw: bytes,
+    encoding: str,
+    filename_hint: str | None,
+    raw_stem: str = "",
+) -> tuple[str, list[str]]:
     text = raw.decode(encoding, errors="replace")
     warnings: list[str] = []
     langs = [m.group(1).lower() for m in _IDX_LANG_RE.finditer(text)]
@@ -633,8 +652,12 @@ def _analyze_idx(raw: bytes, encoding: str, filename_hint: str | None) -> tuple[
         return filename_hint or "未知", warnings
 
     first = langs[0].split("-")[0].split("_")[0]
+    if first == "yue":
+        return "粤语", warnings
     if first in ("zh", "zho", "chi", "cn", "chs", "cht"):
-        if filename_hint in ("繁体", "繁日", "繁英"):
+        if filename_hint == "粤语":
+            return "粤语", warnings
+        if first == "cht" or filename_hint == "繁体" or _has_trad_stem_hint(raw_stem):
             return "繁体", warnings
         return "简体", warnings
     if first in ("ja", "jpn", "jp"):
@@ -643,6 +666,14 @@ def _analyze_idx(raw: bytes, encoding: str, filename_hint: str | None) -> tuple[
         return "英语", warnings
     if first in ("ko", "kor"):
         return "韩语", warnings
+    if first in ("es", "spa", "esp"):
+        return "西班牙语", warnings
+    if first in ("fr", "fra", "fre"):
+        return "法语", warnings
+    if first in ("de", "deu", "ger"):
+        return "德语", warnings
+    if first in ("ru", "rus"):
+        return "俄语", warnings
     return filename_hint or "未知", warnings
 
 
@@ -652,19 +683,26 @@ def analyze_subtitle(
     """Analyze subtitle encoding, language, bilingual status, effects, and ASS fonts."""
     path = Path(file_path)
     ext = path.suffix.lower()
+    raw_stem = path.stem
     filename_hint = extract_filename_language_hint(path.name)
 
     try:
         raw = path.read_bytes()
     except OSError as exc:
         enc_res = EncodingResult(encoding="utf-8", has_bom=False, confidence=0.0, needs_transcode=False)
+        fallback_lbl = filename_hint or "未知"
+        if fallback_lbl == "双语":
+            bcp47, iso639_2 = _resolve_bilingual_codes(0, 0, raw_stem)
+        else:
+            bcp47, iso639_2 = LANGUAGE_MAPPINGS.get(fallback_lbl, ("und", "und"))
         return SubtitleAnalysis(
             path=str(path),
             ext=ext,
             encoding=enc_res,
-            language_label=filename_hint or "未知",
-            bcp47=LANGUAGE_MAPPINGS.get(filename_hint or "未知", ("und", "und"))[0],
-            iso639_2=LANGUAGE_MAPPINGS.get(filename_hint or "未知", ("und", "und"))[1],
+            language_label=fallback_lbl,
+            bcp47=bcp47,
+            iso639_2=iso639_2,
+            is_bilingual=(fallback_lbl == "双语"),
             warnings=[f"无法读取文件: {exc}"],
         )
 
@@ -686,7 +724,10 @@ def analyze_subtitle(
         if not raw.startswith(b"PG"):
             warnings.append("invalid_pgs_header")
         label = filename_hint or "未知"
-        bcp47, iso639_2 = LANGUAGE_MAPPINGS.get(label, ("und", "und"))
+        if label == "双语":
+            bcp47, iso639_2 = _resolve_bilingual_codes(0, 0, raw_stem)
+        else:
+            bcp47, iso639_2 = LANGUAGE_MAPPINGS.get(label, ("und", "und"))
         return SubtitleAnalysis(
             path=str(path),
             ext=ext,
@@ -694,16 +735,19 @@ def analyze_subtitle(
             language_label=label,
             bcp47=bcp47,
             iso639_2=iso639_2,
-            is_bilingual=label in ("简日", "繁日", "简英", "繁英", "双语"),
+            is_bilingual=(label == "双语"),
             is_effects_only=(label == "特效"),
             referenced_fonts=[],
             warnings=warnings,
         )
 
     if ext == ".idx":
-        label, idx_warnings = _analyze_idx(raw, enc_res.encoding, filename_hint)
+        label, idx_warnings = _analyze_idx(raw, enc_res.encoding, filename_hint, raw_stem)
         warnings.extend(idx_warnings)
-        bcp47, iso639_2 = LANGUAGE_MAPPINGS.get(label, ("und", "und"))
+        if label == "双语":
+            bcp47, iso639_2 = _resolve_bilingual_codes(0, 0, raw_stem)
+        else:
+            bcp47, iso639_2 = LANGUAGE_MAPPINGS.get(label, ("und", "und"))
         return SubtitleAnalysis(
             path=str(path),
             ext=ext,
@@ -711,7 +755,7 @@ def analyze_subtitle(
             language_label=label,
             bcp47=bcp47,
             iso639_2=iso639_2,
-            is_bilingual=label in ("简日", "繁日", "简英", "繁英", "双语"),
+            is_bilingual=(label == "双语"),
             is_effects_only=(label == "特效"),
             referenced_fonts=[],
             warnings=warnings,
@@ -729,12 +773,18 @@ def analyze_subtitle(
     else:
         events = []
 
-    label, is_bilingual, is_effects_only, ev_warnings = _analyze_events(
-        events, ext, filename_hint
+    label, is_bilingual, is_effects_only, ev_warnings, doc_stats = _analyze_events(
+        events, ext, filename_hint, raw_stem
     )
     warnings.extend(ev_warnings)
 
-    bcp47, iso639_2 = LANGUAGE_MAPPINGS.get(label, ("und", "und"))
+    if label == "双语":
+        is_bilingual = True
+        bcp47, iso639_2 = _resolve_bilingual_codes(
+            doc_stats["simp"], doc_stats["trad"], raw_stem
+        )
+    else:
+        bcp47, iso639_2 = LANGUAGE_MAPPINGS.get(label, ("und", "und"))
     return SubtitleAnalysis(
         path=str(path),
         ext=ext,

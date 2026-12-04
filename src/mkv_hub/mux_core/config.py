@@ -18,14 +18,23 @@ from mkv_hub.contracts import (
     MuxPreset,
 )
 
+CONFIG_SCHEMA_VERSION = 2
+
 _VALID_DUPLICATE_POLICIES: frozenset[str] = frozenset({"rename", "skip", "overwrite"})
 _VALID_MAKEMKV_SOURCES: frozenset[str] = frozenset({"", "builtin", "beta", "registered"})
 _LEGACY_PRESET_PRIORITY_MAP: dict[str, str] = {
     "default": "双语优先",
     "chs": "简体优先",
     "cht": "繁体优先",
-    "chs-en": "简英优先",
-    "chs-jp": "简日优先",
+    "keep": "原样保留",
+    "chs-en": "双语优先",
+    "chs-jp": "双语优先",
+}
+_LEGACY_PRIORITY_KEY_MAP: dict[str, str] = {
+    "简英优先": "双语优先",
+    "简日优先": "双语优先",
+    "繁日优先": "双语优先",
+    "繁英优先": "双语优先",
 }
 
 DEFAULT_PRESETS: tuple[MuxPreset, ...] = (
@@ -33,61 +42,49 @@ DEFAULT_PRESETS: tuple[MuxPreset, ...] = (
         id="default",
         name="双语优先",
         keep_original_audio=True,
-        keep_original_subs=False,
-        attach_fonts=True,
+        keep_original_subs=True,
+        attach_fonts=False,
         default_priority_key="双语优先",
         duplicate_policy="rename",
         output_dir="",
         filename_template="{name}",
-        drop_compat_audio=True,
+        drop_compat_audio=False,
     ),
     MuxPreset(
         id="chs",
         name="简体优先",
         keep_original_audio=True,
-        keep_original_subs=False,
-        attach_fonts=True,
+        keep_original_subs=True,
+        attach_fonts=False,
         default_priority_key="简体优先",
         duplicate_policy="rename",
         output_dir="",
         filename_template="{name}",
-        drop_compat_audio=True,
+        drop_compat_audio=False,
     ),
     MuxPreset(
         id="cht",
         name="繁体优先",
         keep_original_audio=True,
-        keep_original_subs=False,
-        attach_fonts=True,
+        keep_original_subs=True,
+        attach_fonts=False,
         default_priority_key="繁体优先",
         duplicate_policy="rename",
         output_dir="",
         filename_template="{name}",
-        drop_compat_audio=True,
+        drop_compat_audio=False,
     ),
     MuxPreset(
-        id="chs-en",
-        name="简英优先",
+        id="keep",
+        name="原样保留",
         keep_original_audio=True,
-        keep_original_subs=False,
-        attach_fonts=True,
-        default_priority_key="简英优先",
+        keep_original_subs=True,
+        attach_fonts=False,
+        default_priority_key="原样保留",
         duplicate_policy="rename",
         output_dir="",
         filename_template="{name}",
-        drop_compat_audio=True,
-    ),
-    MuxPreset(
-        id="chs-jp",
-        name="简日优先",
-        keep_original_audio=True,
-        keep_original_subs=False,
-        attach_fonts=True,
-        default_priority_key="简日优先",
-        duplicate_policy="rename",
-        output_dir="",
-        filename_template="{name}",
-        drop_compat_audio=True,
+        drop_compat_audio=False,
     ),
 )
 
@@ -141,8 +138,12 @@ def _normalize_makemkv_source(value: Any) -> str:
 def _normalize_priority_key(value: Any, fallback: str = DEFAULT_PRIORITY_KEY) -> str:
     if isinstance(value, str):
         cleaned = value.strip()
+        if cleaned in _LEGACY_PRIORITY_KEY_MAP:
+            return _LEGACY_PRIORITY_KEY_MAP[cleaned]
         if cleaned in DEFAULT_PRIORITY_PRESETS:
             return cleaned
+    if fallback in _LEGACY_PRIORITY_KEY_MAP:
+        return _LEGACY_PRIORITY_KEY_MAP[fallback]
     if fallback in DEFAULT_PRIORITY_PRESETS:
         return fallback
     return DEFAULT_PRIORITY_KEY
@@ -155,7 +156,9 @@ def _clone_preset(preset: MuxPreset) -> MuxPreset:
         keep_original_audio=bool(preset.keep_original_audio),
         keep_original_subs=bool(preset.keep_original_subs),
         attach_fonts=bool(preset.attach_fonts),
-        default_priority_key=str(preset.default_priority_key or DEFAULT_PRIORITY_KEY),
+        default_priority_key=_normalize_priority_key(
+            preset.default_priority_key or DEFAULT_PRIORITY_KEY
+        ),
         duplicate_policy=_normalize_duplicate_policy(preset.duplicate_policy),
         output_dir=str(preset.output_dir or ""),
         filename_template=str(preset.filename_template or "{name}"),
@@ -227,6 +230,10 @@ class ConfigStore:
                 self._presets = [_clone_preset(p) for p in DEFAULT_PRESETS]
                 return self.get_settings(), self.list_presets()
 
+            is_v2 = (
+                isinstance(raw, dict)
+                and raw.get("schema_version") == CONFIG_SCHEMA_VERSION
+            )
             raw_settings = raw.get("settings") if isinstance(raw, dict) else None
             if isinstance(raw_settings, dict):
                 raw_input_dir = str(raw_settings.get("input_dir", "") or "").strip()
@@ -255,6 +262,15 @@ class ConfigStore:
                     eff_input_dir = raw_input_dir or default_input_dir()
                     eff_output_dir = raw_output_dir or default_output_dir()
 
+                if is_v2:
+                    keep_subs = bool(raw_settings.get("keep_original_subs", True))
+                    attach_fonts = bool(raw_settings.get("attach_fonts", False))
+                    drop_compat = bool(raw_settings.get("drop_compat_audio", False))
+                else:
+                    keep_subs = True
+                    attach_fonts = False
+                    drop_compat = False
+
                 self._settings = AppSettings(
                     mkvmerge_path=str(raw_settings.get("mkvmerge_path", "")),
                     ffmpeg_path=str(raw_settings.get("ffmpeg_path", "")),
@@ -273,9 +289,9 @@ class ConfigStore:
                     ),
                     default_priority_key=priority_key,
                     keep_original_audio=bool(raw_settings.get("keep_original_audio", True)),
-                    keep_original_subs=bool(raw_settings.get("keep_original_subs", False)),
-                    attach_fonts=bool(raw_settings.get("attach_fonts", True)),
-                    drop_compat_audio=bool(raw_settings.get("drop_compat_audio", True)),
+                    keep_original_subs=keep_subs,
+                    attach_fonts=attach_fonts,
+                    drop_compat_audio=drop_compat,
                 )
             else:
                 self._settings = AppSettings(input_dir=seed_in, output_dir=seed_out)
@@ -291,15 +307,25 @@ class ConfigStore:
                     name = str(item.get("name", "")).strip()
                     if not preset_id or not name or preset_id in seen_ids:
                         continue
+                    if not is_v2 and preset_id in ("chs-en", "chs-jp"):
+                        continue
                     seen_ids.add(preset_id)
+                    if is_v2:
+                        p_keep_subs = bool(item.get("keep_original_subs", True))
+                        p_attach_fonts = bool(item.get("attach_fonts", False))
+                        p_drop_compat = bool(item.get("drop_compat_audio", False))
+                    else:
+                        p_keep_subs = True
+                        p_attach_fonts = False
+                        p_drop_compat = False
                     parsed_presets.append(
                         MuxPreset(
                             id=preset_id,
                             name=name,
                             keep_original_audio=bool(item.get("keep_original_audio", True)),
-                            keep_original_subs=bool(item.get("keep_original_subs", False)),
-                            attach_fonts=bool(item.get("attach_fonts", True)),
-                            default_priority_key=str(
+                            keep_original_subs=p_keep_subs,
+                            attach_fonts=p_attach_fonts,
+                            default_priority_key=_normalize_priority_key(
                                 item.get("default_priority_key", DEFAULT_PRIORITY_KEY)
                                 or DEFAULT_PRIORITY_KEY
                             ),
@@ -308,7 +334,7 @@ class ConfigStore:
                             ),
                             output_dir=str(item.get("output_dir", "")),
                             filename_template=str(item.get("filename_template", "{name}") or "{name}"),
-                            drop_compat_audio=bool(item.get("drop_compat_audio", True)),
+                            drop_compat_audio=p_drop_compat,
                         )
                     )
 
@@ -370,9 +396,15 @@ class ConfigStore:
             self._persist()
             return True
 
+    def save(self) -> None:
+        """Persist current settings and presets to disk with schema_version = 2."""
+        with self._lock:
+            self._persist()
+
     def _persist(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
+            "schema_version": CONFIG_SCHEMA_VERSION,
             "settings": asdict(self._settings),
             "presets": [asdict(p) for p in self._presets],
         }
