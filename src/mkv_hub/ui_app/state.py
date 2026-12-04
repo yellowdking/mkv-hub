@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import os
+import re
 import shutil
 import sys
 import threading
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from mkv_hub.contracts import (
+    DEFAULT_PRIORITY_KEY,
     DEFAULT_PRIORITY_PRESETS,
     LANGUAGE_LABELS,
     AppSettings,
@@ -34,10 +36,23 @@ from mkv_hub.contracts import (
     TrackOverride,
     VideoAsset,
 )
-from mkv_hub.mux_core import ConfigStore, FakeMuxBackend, MkvmergeBackend, MuxCore, MuxQueueManager
+from mkv_hub.mux_core import (
+    ConfigStore,
+    FakeMuxBackend,
+    MkvmergeBackend,
+    MuxCore,
+    MuxQueueManager,
+    default_input_dir,
+    ensure_makemkv_defaults,
+    parse_bdinfo,
+    refresh_makemkv_beta_key,
+    set_makemkv_key,
+)
 from mkv_hub.sub_engine import SubtitleEngine
+from mkv_hub.ui_app.auth import AuthManager, hash_password
 
 DEFAULT_PRESET_ID = "default"
+_MAKEMKV_KEY_LINE_RE = re.compile(r'^\s*app_Key\s*=\s*"([^"]*)"', re.MULTILINE)
 
 
 def _clamp_concurrency(value: Any) -> int:
@@ -57,7 +72,7 @@ def _valid_duplicate_policy(value: Any) -> DuplicatePolicy:
 def _valid_priority_key(value: Any) -> str:
     if isinstance(value, str) and value in DEFAULT_PRIORITY_PRESETS:
         return value
-    return "简日优先"
+    return DEFAULT_PRIORITY_KEY
 
 
 def is_desktop_open_supported() -> bool:
@@ -85,11 +100,13 @@ class AppService:
         backend: MuxBackend | None = None,
         config_store: ConfigStore | None = None,
         queue_manager: MuxQueueManager | None = None,
+        auth_manager: AuthManager | None = None,
         use_mock: bool = False,
         config_path: str | Path | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._use_mock = use_mock
+        self._auth = auth_manager or AuthManager()
 
         self._config_store = config_store or ConfigStore(config_path=config_path)
         self._settings = self._config_store.get_settings()
@@ -129,6 +146,65 @@ class AppService:
         self._plans_by_video: dict[str, EpisodePlan] = {}
         self._pending_subtitles: list[SubtitleBinding] = []
         self._effective_bindings: dict[str, list[SubtitleBinding]] = {}
+
+    @property
+    def auth(self) -> AuthManager:
+        return self._auth
+
+    def get_auth_status(
+        self, token: str | None = None, *, authenticated: bool | None = None
+    ) -> dict[str, bool]:
+        with self._lock:
+            return self._auth.get_status(
+                self._settings, token, authenticated=authenticated
+            )
+
+    def setup_auth(self, password: str, *, skip: bool = False) -> dict[str, bool]:
+        with self._lock:
+            if skip:
+                self._settings.password_hash = ""
+                self._settings.auth_setup_done = True
+            else:
+                if not password or not password.strip():
+                    raise ValueError("请输入密码")
+                self._settings.password_hash = hash_password(password)
+                self._settings.auth_setup_done = True
+            self._settings = self._config_store.save_settings(self._settings)
+            return self._auth.get_status(self._settings, authenticated=True)
+
+    def verify_login(self, password: str) -> bool:
+        with self._lock:
+            return self._auth.verify_active_password(password, self._settings)
+
+    def is_auth_required(self) -> bool:
+        with self._lock:
+            return self._auth.is_auth_required(self._settings)
+
+    def verify_session_token(self, token: str | None) -> bool:
+        with self._lock:
+            return self._auth.verify_session_token(token, self._settings)
+
+    def build_set_cookie_header(self) -> str:
+        with self._lock:
+            return self._auth.build_set_cookie_header(self._settings)
+
+    def get_input_dir(self) -> str:
+        with self._lock:
+            return (self._settings.input_dir or "").strip() or default_input_dir()
+
+    def _makemkv_settings_conf_path(self) -> Path:
+        return self._config_store.path.parent / "settings.conf"
+
+    def _has_makemkv_conf_key(self) -> bool:
+        conf_path = self._makemkv_settings_conf_path()
+        if not conf_path.is_file():
+            return False
+        try:
+            text = conf_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        match = _MAKEMKV_KEY_LINE_RE.search(text)
+        return bool(match and match.group(1).strip())
 
     def _pick_initial_preset_id(self) -> str:
         ids = {p.id for p in self._presets}
@@ -379,6 +455,16 @@ class AppService:
             if "attach_fonts" in payload:
                 val = payload["attach_fonts"]
                 override.attach_fonts = None if val is None else bool(val)
+            if "track_order" in payload:
+                raw_order = payload["track_order"]
+                if raw_order is None:
+                    override.track_order = []
+                elif isinstance(raw_order, list):
+                    override.track_order = [
+                        str(k).strip() for k in raw_order if str(k).strip()
+                    ]
+                else:
+                    raise ValueError("轨道顺序格式无效")
 
             track_patch = payload.get("track")
             if isinstance(track_patch, dict):
@@ -429,6 +515,92 @@ class AppService:
 
             self._rebuild_single_plan(video_id)
             return self.get_state()
+
+    def apply_bdinfo(self, video_id: str, raw_text: str) -> dict[str, Any]:
+        with self._lock:
+            if not raw_text or not raw_text.strip():
+                raise ValueError("请输入 BDInfo 内容")
+            video = next((v for v in self._inventory.videos if v.id == video_id), None)
+            if video is None:
+                raise KeyError("未找到视频")
+
+            probe = self._probes.get(video_id)
+            if probe is None:
+                probe = self._mux_core.probe_video(video.path)
+                self._probes[video_id] = probe
+
+            parsed = parse_bdinfo(raw_text)
+            if (
+                not parsed.audio_tracks
+                and not parsed.subtitle_tracks
+                and not parsed.disc_title
+            ):
+                raise ValueError("未能解析到 BDInfo 信息")
+
+            override = self._overrides_by_video.setdefault(
+                video_id, EpisodeOverride(video_id=video_id)
+            )
+
+            emb_audio = [t for t in probe.tracks if t.track_type == "audio"]
+            for bd_track, emb_track in zip(parsed.audio_tracks, emb_audio):
+                key = f"emb:audio:{emb_track.track_id}"
+                t_ov = override.track_overrides.setdefault(key, TrackOverride())
+                if bd_track.language_label in LANGUAGE_LABELS and (
+                    bd_track.language_label != "未知"
+                    or emb_track.language_label == "未知"
+                ):
+                    t_ov.language_label = bd_track.language_label
+                if bd_track.track_name:
+                    t_ov.track_name = bd_track.track_name
+
+            emb_subs = [t for t in probe.tracks if t.track_type == "subtitle"]
+            for bd_track, emb_track in zip(parsed.subtitle_tracks, emb_subs):
+                key = f"emb:subtitle:{emb_track.track_id}"
+                t_ov = override.track_overrides.setdefault(key, TrackOverride())
+                if bd_track.language_label in LANGUAGE_LABELS and (
+                    bd_track.language_label != "未知"
+                    or emb_track.language_label == "未知"
+                ):
+                    t_ov.language_label = bd_track.language_label
+                if bd_track.track_name:
+                    t_ov.track_name = bd_track.track_name
+
+            if parsed.disc_title and override.output_name is None:
+                clean_title = re.sub(r'[\\/:*?"<>|\r\n]+', " ", parsed.disc_title)
+                clean_title = re.sub(r"\s{2,}", " ", clean_title).strip(" .")
+                if clean_title:
+                    override.output_name = clean_title
+
+            self._rebuild_single_plan(video_id)
+            return self.get_state()
+
+    def update_makemkv_key(
+        self, *, action: str | None = None, key: str | None = None
+    ) -> dict[str, Any]:
+        with self._lock:
+            config_dir = self._config_store.path.parent
+            settings_conf, _ = ensure_makemkv_defaults(config_dir)
+            if action == "refresh":
+                resolved_key = refresh_makemkv_beta_key(settings_conf)
+            else:
+                cleaned = str(key or "").strip()
+                if not cleaned:
+                    raise ValueError("请输入 MakeMKV 密钥")
+                set_makemkv_key(cleaned, settings_conf)
+                resolved_key = cleaned
+
+            self._settings.makemkv_key = resolved_key
+            self._settings = self._config_store.save_settings(self._settings)
+            masked = (
+                f"{resolved_key[:6]}...{resolved_key[-4:]}"
+                if len(resolved_key) > 12
+                else "****"
+            )
+            return {
+                "ok": True,
+                "masked_key": masked,
+                "state": self.get_state(authenticated=True),
+            }
 
     def reset_episode_override(self, video_id: str) -> dict[str, Any]:
         with self._lock:
@@ -671,7 +843,7 @@ class AppService:
                 keep_original_subs=bool(payload.get("keep_original_subs", False)),
                 attach_fonts=bool(payload.get("attach_fonts", True)),
                 default_priority_key=_valid_priority_key(
-                    payload.get("default_priority_key", "简日优先")
+                    payload.get("default_priority_key", DEFAULT_PRIORITY_KEY)
                 ),
                 duplicate_policy=_valid_duplicate_policy(
                     payload.get("duplicate_policy", "rename")
@@ -679,6 +851,7 @@ class AppService:
                 output_dir=str(payload.get("output_dir", "")).strip(),
                 filename_template=str(payload.get("filename_template", "{name}")).strip()
                 or "{name}",
+                drop_compat_audio=bool(payload.get("drop_compat_audio", True)),
             )
             self._config_store.save_preset(preset)
             self._presets = self._config_store.list_presets()
@@ -717,6 +890,24 @@ class AppService:
                 )
             if "output_dir" in payload:
                 self._settings.output_dir = str(payload["output_dir"] or "").strip()
+            if "input_dir" in payload:
+                self._settings.input_dir = str(payload["input_dir"] or "").strip()
+            if "makemkv_key" in payload:
+                mk_key = str(payload["makemkv_key"] or "").strip()
+                self._settings.makemkv_key = mk_key
+                if mk_key:
+                    settings_conf, _ = ensure_makemkv_defaults(
+                        self._config_store.path.parent
+                    )
+                    set_makemkv_key(mk_key, settings_conf)
+            if bool(payload.get("clear_password")):
+                self._settings.password_hash = ""
+                self._settings.auth_setup_done = True
+            elif "password" in payload:
+                raw_pw = str(payload["password"] or "")
+                if raw_pw.strip():
+                    self._settings.password_hash = hash_password(raw_pw)
+                    self._settings.auth_setup_done = True
             if "default_preset_id" in payload:
                 pid = str(payload["default_preset_id"] or "")
                 if any(p.id == pid for p in self._presets):
@@ -727,7 +918,7 @@ class AppService:
             self._tool_status = self._detect_tools_internal()
             if self._inventory.videos:
                 self._rebuild_all_plans()
-            return self.get_state()
+            return self.get_state(authenticated=True)
 
     def _sync_settings_to_core(self) -> None:
         update_fn = getattr(self._mux_core, "update_settings", None)
@@ -739,17 +930,25 @@ class AppService:
     def get_queue(self) -> list[dict[str, Any]]:
         return [self._serialize_job(job) for job in self._queue.list_jobs()]
 
-    def get_state(self) -> dict[str, Any]:
+    def get_state(self, *, authenticated: bool | None = None) -> dict[str, Any]:
         with self._lock:
             sub_assets = {s.id: s for s in self._inventory.subtitles}
             videos_summary = [
                 {"id": v.id, "filename": v.filename, "clean_title": v.clean_title}
                 for v in self._inventory.videos
             ]
+            settings_dict = asdict(self._settings)
+            settings_dict.pop("password_hash", None)
             return {
                 "imported_paths": list(self._imported_paths),
                 "tools": self._serialize_tool_status(self._tool_status),
-                "settings": asdict(self._settings),
+                "settings": settings_dict,
+                "auth": self._auth.get_status(
+                    self._settings, authenticated=authenticated
+                ),
+                "makemkv_key_configured": bool(
+                    self._settings.makemkv_key.strip() or self._has_makemkv_conf_key()
+                ),
                 "presets": [asdict(p) for p in self._presets],
                 "active_preset_id": self._active_preset_id,
                 "priority_keys": list(DEFAULT_PRIORITY_PRESETS.keys()),
@@ -844,6 +1043,7 @@ class AppService:
             "is_default": track.is_default,
             "is_forced": track.is_forced,
             "disabled_reason": track.disabled_reason,
+            "codec_label": track.codec_label,
         }
 
     def _serialize_plan(self, plan: EpisodePlan) -> dict[str, Any]:
@@ -867,6 +1067,7 @@ class AppService:
             "keep_original_audio": override.keep_original_audio,
             "keep_original_subs": override.keep_original_subs,
             "attach_fonts": override.attach_fonts,
+            "track_order": list(override.track_order),
         }
 
     @staticmethod
