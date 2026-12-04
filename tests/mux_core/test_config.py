@@ -78,6 +78,7 @@ class ConfigStoreTest(unittest.TestCase):
                     password_hash="scrypt:abc",
                     auth_setup_done=True,
                     makemkv_key="T-test-key",
+                    makemkv_key_source="beta",
                 )
             )
             self.assertEqual(saved.concurrency, 4)
@@ -91,6 +92,22 @@ class ConfigStoreTest(unittest.TestCase):
             self.assertEqual(reloaded.password_hash, "scrypt:abc")
             self.assertTrue(reloaded.auth_setup_done)
             self.assertEqual(reloaded.makemkv_key, "T-test-key")
+            self.assertEqual(reloaded.makemkv_key_source, "beta")
+
+            for valid_source in ("", "builtin", "beta", "registered"):
+                saved_source = store.save_settings(AppSettings(makemkv_key_source=valid_source))
+                self.assertEqual(saved_source.makemkv_key_source, valid_source)
+                self.assertEqual(ConfigStore(cfg_path).get_settings().makemkv_key_source, valid_source)
+
+            invalid_saved = store.save_settings(AppSettings(makemkv_key_source="permanent"))
+            self.assertEqual(invalid_saved.makemkv_key_source, "")
+
+            raw_json = cfg_path.read_text(encoding="utf-8")
+            cfg_path.write_text(
+                raw_json.replace('"makemkv_key_source": ""', '"makemkv_key_source": "invalid-src"'),
+                encoding="utf-8",
+            )
+            self.assertEqual(ConfigStore(cfg_path).get_settings().makemkv_key_source, "")
 
             low = store.save_settings(AppSettings(concurrency=0))
             self.assertEqual(low.concurrency, 1)

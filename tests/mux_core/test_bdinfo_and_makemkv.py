@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,6 +15,7 @@ from mkv_hub.mux_core import (
     classify_makemkv_key,
     encrypt_passcode_secret,
     ensure_makemkv_defaults,
+    is_builtin_makemkv_key,
     is_direct_makemkv_key,
     mask_makemkv_key,
     parse_bdinfo,
@@ -23,6 +25,7 @@ from mkv_hub.mux_core import (
     set_makemkv_key,
     unlock_builtin_makemkv_key,
     unlock_passcode_secret,
+    validate_direct_makemkv_key,
 )
 
 
@@ -176,11 +179,33 @@ Presentation Graphics           English         32.00 kbps
 
     def test_classify_mask_read_and_resolve_makemkv_key(self) -> None:
         self.assertEqual(classify_makemkv_key(""), "")
-        self.assertEqual(classify_makemkv_key("M-SyntheticPermanent_123456"), "permanent")
-        self.assertEqual(classify_makemkv_key("m-SyntheticLower_123456"), "permanent")
+        self.assertEqual(classify_makemkv_key("   ", source="builtin"), "")
+        self.assertEqual(classify_makemkv_key("M-SyntheticPermanent_123456"), "registered")
+        self.assertEqual(classify_makemkv_key("m-SyntheticLower_123456"), "registered")
         self.assertEqual(classify_makemkv_key("T-SyntheticBeta_123456"), "beta")
         self.assertEqual(classify_makemkv_key("t-SyntheticBeta_123456"), "beta")
-        self.assertEqual(classify_makemkv_key("X-CustomFormat_123456"), "custom")
+        self.assertEqual(classify_makemkv_key("X-CustomFormat_123456"), "registered")
+
+        # Source override takes precedence for non-empty keys
+        self.assertEqual(classify_makemkv_key("M-SyntheticAny_123456", source="builtin"), "builtin")
+        self.assertEqual(classify_makemkv_key("M-SyntheticAny_123456", source="beta"), "beta")
+        self.assertEqual(classify_makemkv_key("T-SyntheticAny_123456", source="registered"), "registered")
+        self.assertEqual(classify_makemkv_key("T-SyntheticAny_123456", source="invalid"), "beta")
+
+        # Fingerprint matching via is_builtin_makemkv_key
+        self.assertFalse(is_builtin_makemkv_key(""))
+        self.assertFalse(is_builtin_makemkv_key("   "))
+        self.assertFalse(is_builtin_makemkv_key("M-SyntheticNonMatching_123456"))
+
+        synthetic_builtin = "M-SyntheticBuiltinKey_1234567890"
+        synthetic_fp = hashlib.sha256(
+            b"mkv-hub-builtin-v1:" + synthetic_builtin.encode("utf-8")
+        ).hexdigest()
+        with patch("mkv_hub.mux_core.makemkv._BUILTIN_KEY_FINGERPRINT", synthetic_fp):
+            self.assertTrue(is_builtin_makemkv_key(f"  {synthetic_builtin}  "))
+            self.assertFalse(is_builtin_makemkv_key("M-SyntheticOtherKey_1234567890"))
+            self.assertEqual(classify_makemkv_key(synthetic_builtin), "builtin")
+            self.assertEqual(classify_makemkv_key(synthetic_builtin, source="registered"), "registered")
 
         self.assertEqual(mask_makemkv_key(""), "")
         self.assertEqual(mask_makemkv_key("short"), "****")
@@ -192,6 +217,23 @@ Presentation Graphics           English         32.00 kbps
         self.assertFalse(is_direct_makemkv_key("too-short"))
         self.assertFalse(is_direct_makemkv_key("bad key with spaces 1234567890"))
 
+        with self.assertRaisesRegex(ValueError, "请输入注册码"):
+            validate_direct_makemkv_key("   ")
+        with self.assertRaisesRegex(ValueError, "注册码无效"):
+            validate_direct_makemkv_key("sample-passcode")
+        self.assertEqual(
+            validate_direct_makemkv_key("  T-SyntheticBeta_1234567890  "),
+            ("T-SyntheticBeta_1234567890", "beta"),
+        )
+        self.assertEqual(
+            validate_direct_makemkv_key("  t-SyntheticLowerBeta_1234567890  "),
+            ("t-SyntheticLowerBeta_1234567890", "beta"),
+        )
+        self.assertEqual(
+            validate_direct_makemkv_key("  M-SyntheticRegistered_1234567890  "),
+            ("M-SyntheticRegistered_1234567890", "registered"),
+        )
+
         with tempfile.TemporaryDirectory() as tmp:
             settings_path = Path(tmp) / "settings.conf"
             self.assertEqual(read_makemkv_key(settings_path), "")
@@ -200,7 +242,7 @@ Presentation Graphics           English         32.00 kbps
             set_makemkv_key("T-SyntheticBeta_1234567890", settings_path)
             self.assertEqual(read_makemkv_key(settings_path), "T-SyntheticBeta_1234567890")
 
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "请输入密钥或口令"):
             resolve_makemkv_key_input("   ")
 
         with patch(
@@ -209,17 +251,21 @@ Presentation Graphics           English         32.00 kbps
         ):
             self.assertEqual(
                 resolve_makemkv_key_input("  magic-pass  "),
-                ("M-UnlockedSynthetic_1234567890", "permanent"),
+                ("M-UnlockedSynthetic_1234567890", "builtin"),
             )
             self.assertEqual(
                 resolve_makemkv_key_input("  M-DirectSynthetic_1234567890  "),
-                ("M-DirectSynthetic_1234567890", "permanent"),
+                ("M-DirectSynthetic_1234567890", "registered"),
             )
             self.assertEqual(
                 resolve_makemkv_key_input("T-DirectBetaSynthetic_1234567890"),
                 ("T-DirectBetaSynthetic_1234567890", "beta"),
             )
-            with self.assertRaises(ValueError):
+            self.assertEqual(
+                resolve_makemkv_key_input("t-DirectBetaLower_1234567890"),
+                ("t-DirectBetaLower_1234567890", "beta"),
+            )
+            with self.assertRaisesRegex(ValueError, "口令或密钥无效"):
                 resolve_makemkv_key_input("invalid-input")
 
 

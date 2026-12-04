@@ -27,7 +27,7 @@ from mkv_hub.contracts import (
 
 class ContractsSmokeTest(unittest.TestCase):
     def test_version_and_language_mappings_complete(self) -> None:
-        self.assertEqual(__version__, "0.3.1")
+        self.assertEqual(__version__, "0.3.2")
         self.assertEqual(
             LANGUAGE_LABELS,
             ("双语", "简英", "繁英", "简日", "繁日", "简体", "繁体", "英语", "日语", "韩语", "特效", "未知"),
@@ -84,6 +84,7 @@ class ContractsSmokeTest(unittest.TestCase):
         self.assertEqual(settings.password_hash, "")
         self.assertFalse(settings.auth_setup_done)
         self.assertEqual(settings.makemkv_key, "")
+        self.assertEqual(settings.makemkv_key_source, "")
         self.assertEqual(emb.channels, 0)
         self.assertEqual(emb.channel_layout, "")
         self.assertEqual(emb.codec_label, "")
