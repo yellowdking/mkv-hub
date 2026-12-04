@@ -10,7 +10,13 @@ from mkv_hub.mux_core.backend import (
     parse_mkvmerge_progress,
 )
 from mkv_hub.mux_core.bdinfo import BDInfoTrack, ParsedBDInfo, parse_bdinfo
-from mkv_hub.mux_core.config import DEFAULT_PRESETS, ConfigStore, default_input_dir
+from mkv_hub.mux_core.config import (
+    DEFAULT_PRESETS,
+    ConfigStore,
+    default_input_dir,
+    default_output_dir,
+    is_container_mode,
+)
 from mkv_hub.mux_core.core import MuxCore
 from mkv_hub.mux_core.makemkv import (
     BUILTIN_ENCRYPTED_MAKEMKV_KEY,
@@ -46,11 +52,13 @@ __all__ = [
     "build_mkvmerge_command",
     "classify_makemkv_key",
     "default_input_dir",
+    "default_output_dir",
     "detect_tools",
     "encrypt_passcode_secret",
     "ensure_makemkv_defaults",
     "extract_makemkv_beta_key",
     "is_builtin_makemkv_key",
+    "is_container_mode",
     "is_direct_makemkv_key",
     "map_language_label",
     "mask_makemkv_key",

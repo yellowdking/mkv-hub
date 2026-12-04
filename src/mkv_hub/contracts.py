@@ -173,8 +173,22 @@ class EpisodeKey:
 
 
 @dataclass(slots=True)
+class BdmvPlaylistInfo:
+    """Parsed Blu-ray MPLS playlist metadata for main-feature ranking and selection."""
+
+    playlist_name: str
+    playlist_path: str
+    duration_seconds: float = 0.0
+    size_bytes: int = 0
+    chapter_count: int = 0
+    clip_names: list[str] = field(default_factory=list)
+    feature_score: int = 0
+    is_main_feature: bool = False
+
+
+@dataclass(slots=True)
 class VideoAsset:
-    """Discovered video file ready for episode grouping and muxing."""
+    """Discovered video file or collapsed BDMV disc ready for grouping and muxing."""
 
     id: str
     path: str
@@ -183,6 +197,14 @@ class VideoAsset:
     group_key: str
     clean_title: str
     episode_key: EpisodeKey = field(default_factory=EpisodeKey)
+    source_type: str = "file"
+    project_name: str = ""
+    disc_root: str = ""
+    playlist_name: str = ""
+    duration_seconds: float = 0.0
+    size_bytes: int = 0
+    chapter_count: int = 0
+    playlists: list[BdmvPlaylistInfo] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -355,6 +377,7 @@ class EpisodeOverride:
     subtitle_video_overrides: dict[str, str | None] = field(default_factory=dict)
     track_overrides: dict[str, TrackOverride] = field(default_factory=dict)
     track_order: list[str] = field(default_factory=list)
+    playlist_name: str | None = None
 
 
 @dataclass(slots=True)
@@ -424,6 +447,11 @@ class AppSettings:
     auth_setup_done: bool = False
     makemkv_key: str = ""
     makemkv_key_source: str = ""
+    default_priority_key: str = "双语优先"
+    keep_original_audio: bool = True
+    keep_original_subs: bool = False
+    attach_fonts: bool = True
+    drop_compat_audio: bool = True
 
 
 @dataclass(slots=True)

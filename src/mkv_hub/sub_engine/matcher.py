@@ -86,11 +86,17 @@ def _group_videos(videos: list[VideoAsset]) -> list[EpisodeMatchGroup]:
     """Cluster videos into EpisodeMatchGroups by title and explicit season."""
     by_base: dict[str, list[VideoAsset]] = {}
     for vid in videos:
-        base = vid.group_key.split("::s", 1)[0]
+        if vid.source_type == "bdmv" or vid.group_key.startswith("bdmv::"):
+            base = vid.group_key
+        else:
+            base = vid.group_key.split("::s", 1)[0]
         by_base.setdefault(base, []).append(vid)
 
     buckets: dict[str, list[VideoAsset]] = {}
     for base, base_videos in by_base.items():
+        if base.startswith("bdmv::") or any(v.source_type == "bdmv" for v in base_videos):
+            buckets.setdefault(base, []).extend(base_videos)
+            continue
         explicit_seasons = {
             v.episode_key.season
             for v in base_videos
@@ -112,12 +118,20 @@ def _group_videos(videos: list[VideoAsset]) -> list[EpisodeMatchGroup]:
     for gkey in sorted(buckets.keys()):
         vids = sorted(buckets[gkey], key=_video_sort_key)
         sample = vids[0]
-        base_name = sample.clean_title or infer_title_from_dir(sample.dir_path) or gkey
-        if "::s" in gkey:
-            s_suffix = gkey.split("::s", 1)[1]
-            gname = f"{base_name} S{s_suffix}"
+        if sample.source_type == "bdmv" or gkey.startswith("bdmv::"):
+            gname = (
+                sample.project_name
+                or sample.clean_title
+                or infer_title_from_dir(sample.dir_path)
+                or "BluRay"
+            )
         else:
-            gname = base_name
+            base_name = sample.clean_title or infer_title_from_dir(sample.dir_path) or gkey
+            if "::s" in gkey:
+                s_suffix = gkey.split("::s", 1)[1]
+                gname = f"{base_name} S{s_suffix}"
+            else:
+                gname = base_name
         groups.append(
             EpisodeMatchGroup(
                 group_key=gkey,
@@ -135,6 +149,25 @@ def _score_pair(
     dir_slot_counts: dict[tuple[str, MediaKind, str | None], int],
     dir_movie_counts: dict[str, int],
 ) -> tuple[float, str]:
+    if vid.source_type == "bdmv":
+        same_dir = _same_dir(sub.dir_path, vid.dir_path)
+        is_disc_child = os.path.normcase(str(Path(sub.dir_path).parent)) == os.path.normcase(
+            vid.dir_path
+        )
+        title_sim = max(
+            compute_title_similarity(sub.clean_title, vid.clean_title),
+            compute_title_similarity(sub.clean_title, infer_title_from_dir(vid.dir_path)),
+        )
+        if same_dir or is_disc_child:
+            score = 0.90 + 0.06 * title_sim + (0.04 if same_dir else 0.02)
+            return round(min(1.0, max(0.0, score)), 4), "bdmv_disc_sub"
+        if title_sim >= 0.50:
+            score = 0.75 + 0.25 * title_sim
+            return round(min(1.0, max(0.0, score)), 4), "bdmv_title_match"
+        if title_sim >= 0.35:
+            return round(min(0.79, max(0.0, 0.75 * title_sim)), 4), "title_fuzzy"
+        return 0.0, "title_unrelated"
+
     sk = sub.episode_key
     vk = vid.episode_key
 

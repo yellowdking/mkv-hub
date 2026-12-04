@@ -6,9 +6,9 @@ services:
     ports:
       - "8080:8080"
     volumes:
-      - ./config:/config
-      - ./media:/media
-      - ./output:/output
+      - ./config:/config # 配置目录
+      - ./media:/media # 固定检索目录
+      - ./output:/output # 固定输出目录
     environment:
       - TZ=Asia/Shanghai
       # - PUID=1000

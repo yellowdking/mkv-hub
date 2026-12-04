@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from mkv_hub.contracts import (
     EmbeddedTrack,
@@ -497,6 +499,92 @@ class MuxCorePlannerTest(unittest.TestCase):
                 [t.track_key for t in plan_reordered.tracks[:4]],
                 ["emb:video:0", "ext:s_en", "emb:audio:2", "emb:audio:1"],
             )
+
+    def test_v040_bdmv_release_dots_safe_output_dir_embedded_subs_and_queue_title(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            media_root = Path(tmp) / "media"
+            release_name = "Fall.2.Deadpoint.2026.1080p.Blu-ray.AVC.DTS-HD.MA5.1-DiY@HDHome"
+            disc_dir = media_root / release_name
+            playlist_dir = disc_dir / "BDMV" / "PLAYLIST"
+            playlist_dir.mkdir(parents=True)
+            mpls_path = playlist_dir / "00001.mpls"
+            mpls_path.write_bytes(b"MPLS")
+
+            bd_video = VideoAsset(
+                id="v_bdmv",
+                path=str(mpls_path),
+                filename=release_name,
+                dir_path=str(disc_dir),
+                group_key=f"bdmv::{str(disc_dir).lower()}",
+                clean_title=release_name,
+                source_type="bdmv",
+                project_name=release_name,
+                disc_root=str(disc_dir),
+                playlist_name="00001.mpls",
+            )
+            probe = MediaProbeResult(
+                path=str(mpls_path),
+                resolution="1080p",
+                video_codec="AVC",
+                tracks=[
+                    EmbeddedTrack(0, "video", "AVC", is_default=True),
+                    EmbeddedTrack(1, "audio", "DTS-HD Master Audio", "eng", "英语", channels=6, codec_label="DTS-HD.MA.5.1", is_default=True),
+                    EmbeddedTrack(2, "subtitle", "HDMV PGS", "eng", "英语", is_default=True),
+                    EmbeddedTrack(3, "subtitle", "HDMV PGS", "chi", "简英", is_default=False),
+                    EmbeddedTrack(4, "subtitle", "HDMV PGS", "chi", "简英", is_default=False, is_duplicate_sub=True),
+                ],
+            )
+            inv = ScanInventory(videos=[bd_video])
+            core = MuxCore(FakeMuxBackend())
+            preset = MuxPreset(id="default", name="双语优先", keep_original_subs=False, output_dir="")
+
+            with patch("mkv_hub.mux_core.core.default_output_dir", return_value=""):
+                plan = core.build_episode_plan(bd_video, probe, [], inv, preset)
+
+            # 1. Release folder dots (.1-DiY@HDHome) preserved intact without Path.stem corruption
+            self.assertEqual(plan.output_filename, f"{release_name}.mkv")
+            # 2. Safe output_dir fallback: parent of disc_root (media_root), NEVER inside BDMV or BDMV/PLAYLIST
+            self.assertEqual(plan.output_dir, str(media_root))
+            self.assertNotIn("bdmv", [p.casefold() for p in Path(plan.output_dir).parts])
+
+            # 3. Embedded PGS subtitles enabled by default on BDMV when no external subs exist
+            by_key = {t.track_key: t for t in plan.tracks}
+            self.assertTrue(by_key["emb:subtitle:2"].enabled)
+            self.assertTrue(by_key["emb:subtitle:3"].enabled)
+            self.assertFalse(by_key["emb:subtitle:4"].enabled)
+            self.assertTrue(by_key["emb:subtitle:3"].is_default)
+            self.assertFalse(by_key["emb:subtitle:2"].is_default)
+
+            # 4. Explicit override keep_original_subs=False disables embedded subs even on BDMV
+            ovr_disable = EpisodeOverride(video_id="v_bdmv", keep_original_subs=False)
+            with patch("mkv_hub.mux_core.core.default_output_dir", return_value=""):
+                plan_disabled = core.build_episode_plan(
+                    bd_video, probe, [], inv, preset, override=ovr_disable
+                )
+            self.assertFalse(
+                any(t.enabled for t in plan_disabled.tracks if t.track_type == "subtitle")
+            )
+
+            # 5. Even if disc_root is empty and dir_path points inside BDMV/PLAYLIST, output_dir escapes BDMV
+            legacy_bd = VideoAsset(
+                id="v_legacy_bd",
+                path=str(mpls_path),
+                filename="00001.mpls",
+                dir_path=str(playlist_dir),
+                group_key="bdmv-legacy",
+                clean_title=release_name,
+                project_name=release_name,
+            )
+            with patch("mkv_hub.mux_core.core.default_output_dir", return_value=""):
+                plan_legacy = core.build_episode_plan(legacy_bd, probe, [], inv, preset)
+            self.assertEqual(plan_legacy.output_dir, str(media_root))
+
+            # 6. MuxQueueManager job title uses clean project name (never 00001.mpls)
+            qm = MuxQueueManager(FakeMuxBackend())
+            job = qm.enqueue(plan)
+            self.assertEqual(job.title, release_name)
+            job_raw_mpls = qm.enqueue(plan, title="00001.mpls")
+            self.assertEqual(job_raw_mpls.title, release_name)
 
 
 class MuxQueueManagerTest(unittest.TestCase):

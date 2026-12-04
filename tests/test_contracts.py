@@ -14,6 +14,7 @@ from mkv_hub.contracts import (
     SUBTITLE_FORMAT_PRIORITY,
     VIDEO_EXTENSIONS,
     AppSettings,
+    BdmvPlaylistInfo,
     EmbeddedTrack,
     EpisodeOverride,
     EpisodePlan,
@@ -22,12 +23,13 @@ from mkv_hub.contracts import (
     MuxPreset,
     PlannedTrack,
     SubtitleBinding,
+    VideoAsset,
 )
 
 
 class ContractsSmokeTest(unittest.TestCase):
     def test_version_and_language_mappings_complete(self) -> None:
-        self.assertEqual(__version__, "0.3.2")
+        self.assertEqual(__version__, "0.4.0")
         self.assertEqual(
             LANGUAGE_LABELS,
             ("双语", "简英", "繁英", "简日", "繁日", "简体", "繁体", "英语", "日语", "韩语", "特效", "未知"),
@@ -65,6 +67,15 @@ class ContractsSmokeTest(unittest.TestCase):
         emb = EmbeddedTrack(track_id=0, track_type="audio")
         probe = MediaProbeResult(path="movie.mkv")
         ovr = EpisodeOverride(video_id="v1")
+        pl = BdmvPlaylistInfo(playlist_name="00001.mpls", playlist_path="/media/Disc/BDMV/PLAYLIST/00001.mpls")
+        vid = VideoAsset(
+            id="v1",
+            path="movie.mkv",
+            filename="movie.mkv",
+            dir_path="/media",
+            group_key="movie",
+            clean_title="movie",
+        )
         planned = PlannedTrack(
             track_key="emb:audio:0",
             source="embedded",
@@ -81,10 +92,30 @@ class ContractsSmokeTest(unittest.TestCase):
         self.assertTrue(preset.drop_compat_audio)
         self.assertEqual(settings.concurrency, 1)
         self.assertEqual(settings.input_dir, "")
+        self.assertEqual(settings.output_dir, "")
         self.assertEqual(settings.password_hash, "")
         self.assertFalse(settings.auth_setup_done)
         self.assertEqual(settings.makemkv_key, "")
         self.assertEqual(settings.makemkv_key_source, "")
+        self.assertEqual(settings.default_priority_key, "双语优先")
+        self.assertTrue(settings.keep_original_audio)
+        self.assertFalse(settings.keep_original_subs)
+        self.assertTrue(settings.attach_fonts)
+        self.assertTrue(settings.drop_compat_audio)
+        self.assertEqual(pl.duration_seconds, 0.0)
+        self.assertEqual(pl.size_bytes, 0)
+        self.assertEqual(pl.chapter_count, 0)
+        self.assertEqual(pl.clip_names, [])
+        self.assertEqual(pl.feature_score, 0)
+        self.assertFalse(pl.is_main_feature)
+        self.assertEqual(vid.source_type, "file")
+        self.assertEqual(vid.project_name, "")
+        self.assertEqual(vid.disc_root, "")
+        self.assertEqual(vid.playlist_name, "")
+        self.assertEqual(vid.duration_seconds, 0.0)
+        self.assertEqual(vid.size_bytes, 0)
+        self.assertEqual(vid.chapter_count, 0)
+        self.assertEqual(vid.playlists, [])
         self.assertEqual(emb.channels, 0)
         self.assertEqual(emb.channel_layout, "")
         self.assertEqual(emb.codec_label, "")
@@ -95,6 +126,7 @@ class ContractsSmokeTest(unittest.TestCase):
         self.assertEqual(probe.video_codec, "")
         self.assertEqual(probe.hdr_type, "")
         self.assertEqual(ovr.track_order, [])
+        self.assertIsNone(ovr.playlist_name)
         self.assertEqual(planned.codec_label, "")
         self.assertIsNotNone(SubtitleBinding)
         self.assertIsNotNone(EpisodePlan)

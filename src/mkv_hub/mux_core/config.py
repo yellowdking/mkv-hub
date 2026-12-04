@@ -10,10 +10,23 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from mkv_hub.contracts import DEFAULT_PRIORITY_KEY, AppSettings, DuplicatePolicy, MuxPreset
+from mkv_hub.contracts import (
+    DEFAULT_PRIORITY_KEY,
+    DEFAULT_PRIORITY_PRESETS,
+    AppSettings,
+    DuplicatePolicy,
+    MuxPreset,
+)
 
 _VALID_DUPLICATE_POLICIES: frozenset[str] = frozenset({"rename", "skip", "overwrite"})
 _VALID_MAKEMKV_SOURCES: frozenset[str] = frozenset({"", "builtin", "beta", "registered"})
+_LEGACY_PRESET_PRIORITY_MAP: dict[str, str] = {
+    "default": "双语优先",
+    "chs": "简体优先",
+    "cht": "繁体优先",
+    "chs-en": "简英优先",
+    "chs-jp": "简日优先",
+}
 
 DEFAULT_PRESETS: tuple[MuxPreset, ...] = (
     MuxPreset(
@@ -79,12 +92,27 @@ DEFAULT_PRESETS: tuple[MuxPreset, ...] = (
 )
 
 
+def is_container_mode() -> bool:
+    """Return True when running inside the official mkv-hub container."""
+    return os.environ.get("MKV_HUB_CONTAINER", "").strip() == "1"
+
+
 def default_input_dir() -> str:
-    """Resolve default media input directory from env vars or container /output mount."""
-    for env_key in ("MKV_HUB_INPUT_DIR", "MKV_HUB_MEDIA_DIR"):
+    """Resolve default media search directory from env vars or container /media mount."""
+    for env_key in ("MKV_HUB_MEDIA_DIR", "MKV_HUB_INPUT_DIR"):
         val = os.environ.get(env_key, "").strip()
         if val:
             return val
+    if os.name != "nt" and Path("/media").is_dir():
+        return "/media"
+    return ""
+
+
+def default_output_dir() -> str:
+    """Resolve default remux output directory from env var or container /output mount."""
+    val = os.environ.get("MKV_HUB_OUTPUT_DIR", "").strip()
+    if val:
+        return val
     if os.name != "nt" and Path("/output").is_dir():
         return "/output"
     return ""
@@ -108,6 +136,16 @@ def _normalize_makemkv_source(value: Any) -> str:
     if isinstance(value, str) and value in _VALID_MAKEMKV_SOURCES:
         return value
     return ""
+
+
+def _normalize_priority_key(value: Any, fallback: str = DEFAULT_PRIORITY_KEY) -> str:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if cleaned in DEFAULT_PRIORITY_PRESETS:
+            return cleaned
+    if fallback in DEFAULT_PRIORITY_PRESETS:
+        return fallback
+    return DEFAULT_PRIORITY_KEY
 
 
 def _clone_preset(preset: MuxPreset) -> MuxPreset:
@@ -138,6 +176,11 @@ def _clone_settings(settings: AppSettings) -> AppSettings:
         auth_setup_done=bool(settings.auth_setup_done),
         makemkv_key=str(settings.makemkv_key or ""),
         makemkv_key_source=_normalize_makemkv_source(settings.makemkv_key_source),
+        default_priority_key=_normalize_priority_key(settings.default_priority_key),
+        keep_original_audio=bool(settings.keep_original_audio),
+        keep_original_subs=bool(settings.keep_original_subs),
+        attach_fonts=bool(settings.attach_fonts),
+        drop_compat_audio=bool(settings.drop_compat_audio),
     )
 
 
@@ -146,6 +189,12 @@ def _default_config_path() -> Path:
     if env_path:
         return Path(env_path)
     return Path.home() / ".mkv-hub" / "config.json"
+
+
+def _seed_default_dirs() -> tuple[str, str]:
+    if is_container_mode():
+        return default_input_dir() or "/media", default_output_dir() or "/output"
+    return default_input_dir(), default_output_dir()
 
 
 class ConfigStore:
@@ -165,40 +214,71 @@ class ConfigStore:
     def load(self) -> tuple[AppSettings, list[MuxPreset]]:
         """Load settings and presets from disk, seeding defaults when absent."""
         with self._lock:
+            seed_in, seed_out = _seed_default_dirs()
             if not self._path.exists():
-                self._settings = AppSettings(input_dir=default_input_dir())
+                self._settings = AppSettings(input_dir=seed_in, output_dir=seed_out)
                 self._presets = [_clone_preset(p) for p in DEFAULT_PRESETS]
                 return self.get_settings(), self.list_presets()
 
             try:
                 raw = json.loads(self._path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
-                self._settings = AppSettings(input_dir=default_input_dir())
+                self._settings = AppSettings(input_dir=seed_in, output_dir=seed_out)
                 self._presets = [_clone_preset(p) for p in DEFAULT_PRESETS]
                 return self.get_settings(), self.list_presets()
 
             raw_settings = raw.get("settings") if isinstance(raw, dict) else None
             if isinstance(raw_settings, dict):
                 raw_input_dir = str(raw_settings.get("input_dir", "") or "").strip()
+                raw_output_dir = str(raw_settings.get("output_dir", "") or "").strip()
+                default_preset_id = str(
+                    raw_settings.get("default_preset_id", "default") or "default"
+                )
+                if (
+                    "default_priority_key" in raw_settings
+                    and str(raw_settings.get("default_priority_key") or "").strip()
+                ):
+                    priority_key = _normalize_priority_key(
+                        raw_settings.get("default_priority_key")
+                    )
+                else:
+                    priority_key = _normalize_priority_key(
+                        _LEGACY_PRESET_PRIORITY_MAP.get(
+                            default_preset_id, DEFAULT_PRIORITY_KEY
+                        )
+                    )
+
+                if is_container_mode():
+                    eff_input_dir = default_input_dir() or "/media"
+                    eff_output_dir = default_output_dir() or "/output"
+                else:
+                    eff_input_dir = raw_input_dir or default_input_dir()
+                    eff_output_dir = raw_output_dir or default_output_dir()
+
                 self._settings = AppSettings(
                     mkvmerge_path=str(raw_settings.get("mkvmerge_path", "")),
                     ffmpeg_path=str(raw_settings.get("ffmpeg_path", "")),
                     concurrency=_clamp_concurrency(raw_settings.get("concurrency", 1)),
-                    default_preset_id=str(raw_settings.get("default_preset_id", "default") or "default"),
+                    default_preset_id=default_preset_id,
                     duplicate_policy=_normalize_duplicate_policy(
                         raw_settings.get("duplicate_policy", "rename")
                     ),
-                    output_dir=str(raw_settings.get("output_dir", "")),
-                    input_dir=raw_input_dir or default_input_dir(),
+                    output_dir=eff_output_dir,
+                    input_dir=eff_input_dir,
                     password_hash=str(raw_settings.get("password_hash", "") or ""),
                     auth_setup_done=bool(raw_settings.get("auth_setup_done", False)),
                     makemkv_key=str(raw_settings.get("makemkv_key", "") or ""),
                     makemkv_key_source=_normalize_makemkv_source(
                         raw_settings.get("makemkv_key_source", "")
                     ),
+                    default_priority_key=priority_key,
+                    keep_original_audio=bool(raw_settings.get("keep_original_audio", True)),
+                    keep_original_subs=bool(raw_settings.get("keep_original_subs", False)),
+                    attach_fonts=bool(raw_settings.get("attach_fonts", True)),
+                    drop_compat_audio=bool(raw_settings.get("drop_compat_audio", True)),
                 )
             else:
-                self._settings = AppSettings(input_dir=default_input_dir())
+                self._settings = AppSettings(input_dir=seed_in, output_dir=seed_out)
 
             raw_presets = raw.get("presets") if isinstance(raw, dict) else None
             parsed_presets: list[MuxPreset] = []
@@ -246,7 +326,11 @@ class ConfigStore:
 
     def save_settings(self, settings: AppSettings) -> AppSettings:
         with self._lock:
-            self._settings = _clone_settings(settings)
+            cloned = _clone_settings(settings)
+            if is_container_mode():
+                cloned.input_dir = default_input_dir() or "/media"
+                cloned.output_dir = default_output_dir() or "/output"
+            self._settings = cloned
             self._persist()
             return self.get_settings()
 

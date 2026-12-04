@@ -13,6 +13,7 @@ from mkv_hub.contracts import (
     DEFAULT_PRIORITY_PRESETS,
     LANGUAGE_MAPPINGS,
     SUBTITLE_FORMAT_PRIORITY,
+    VIDEO_EXTENSIONS,
     AppSettings,
     DuplicatePolicy,
     EmbeddedTrack,
@@ -36,7 +37,7 @@ from mkv_hub.mux_core.backend import (
     build_mkvmerge_command,
     normalize_audio_codec_label,
 )
-from mkv_hub.mux_core.config import ConfigStore
+from mkv_hub.mux_core.config import ConfigStore, default_output_dir
 
 _UTF8_EQUIVALENTS: frozenset[str] = frozenset(
     {"utf-8", "utf8", "utf_8", "utf-8-sig", "utf_8_sig", "ascii", "us-ascii"}
@@ -105,17 +106,27 @@ def _format_output_filename(
         name = Path(override.output_name.strip()).name
     else:
         template = (preset.filename_template or "{name}").strip() or "{name}"
-        stem = Path(video.filename).stem
+        raw_filename = video.filename.strip()
+        p_name = Path(raw_filename)
+        if video.source_type != "bdmv" and p_name.suffix.lower() in VIDEO_EXTENSIONS:
+            stem = p_name.stem
+        else:
+            stem = raw_filename
         season_str = (
             f"{video.episode_key.season:02d}"
             if video.episode_key.season is not None
             else ""
         )
         acodec = _primary_audio_codec_label(tracks, probe)
+        group_token = (
+            (video.project_name or stem)
+            if video.group_key.startswith("bdmv::")
+            else (video.group_key or "")
+        )
         replacements = {
             "{name}": stem,
             "{title}": video.clean_title or stem,
-            "{group}": video.group_key or "",
+            "{group}": group_token,
             "{episode}": video.episode_key.episode or "",
             "{season}": season_str,
             "{resolution}": probe.resolution if probe else "",
@@ -135,6 +146,57 @@ def _format_output_filename(
     if not name.lower().endswith(".mkv"):
         name = f"{name}.mkv"
     return name
+
+
+def _strip_bdmv_ancestors(path_obj: Path) -> Path:
+    parts = path_obj.parts
+    for idx, part in enumerate(parts):
+        if part.casefold() == "bdmv":
+            if idx > 0:
+                disc_dir = Path(*parts[:idx])
+                return disc_dir.parent if disc_dir.parent != disc_dir else disc_dir
+            return path_obj.parent if path_obj.parent != path_obj else path_obj
+    return path_obj
+
+
+def _resolve_output_dir(
+    video: VideoAsset,
+    preset: MuxPreset,
+    settings: AppSettings,
+) -> str:
+    explicit = (
+        preset.output_dir.strip()
+        or settings.output_dir.strip()
+        or default_output_dir()
+    )
+    if explicit:
+        return explicit
+
+    v_path = Path(video.path)
+    path_parts_low = [p.casefold() for p in v_path.parts]
+    dir_parts_low = (
+        [p.casefold() for p in Path(video.dir_path).parts] if video.dir_path else []
+    )
+    if (
+        video.source_type == "bdmv"
+        or "bdmv" in path_parts_low
+        or "bdmv" in dir_parts_low
+    ):
+        if video.disc_root:
+            disc_path = Path(video.disc_root)
+            if any(p.casefold() == "bdmv" for p in disc_path.parts):
+                return str(_strip_bdmv_ancestors(disc_path))
+            parent = disc_path.parent
+            return str(parent if str(parent) and parent != disc_path else disc_path)
+        if "bdmv" in path_parts_low:
+            return str(_strip_bdmv_ancestors(v_path))
+        if video.dir_path and "bdmv" in dir_parts_low:
+            return str(_strip_bdmv_ancestors(Path(video.dir_path)))
+        if video.dir_path:
+            p_dir = Path(video.dir_path)
+            return str(p_dir.parent if p_dir.parent != p_dir else p_dir)
+
+    return video.dir_path or str(v_path.parent)
 
 
 def _embedded_track_key(emb: EmbeddedTrack) -> str:
@@ -377,28 +439,38 @@ class MuxCore:
             if override and override.keep_original_audio is not None
             else preset.keep_original_audio
         )
-        keep_subs = (
-            override.keep_original_subs
-            if override and override.keep_original_subs is not None
-            else preset.keep_original_subs
-        )
         attach_fonts = (
             override.attach_fonts
             if override and override.attach_fonts is not None
             else preset.attach_fonts
         )
         track_overrides = override.track_overrides if override else {}
-
-        output_dir = (
-            preset.output_dir.strip()
-            or self.settings.output_dir.strip()
-            or video.dir_path
-            or str(Path(video.path).parent)
-        )
+        sub_video_overrides = override.subtitle_video_overrides if override else {}
 
         sub_assets_by_id: dict[str, SubtitleAsset] = {
             sub.id: sub for sub in inventory.subtitles
         }
+
+        if override and override.keep_original_subs is not None:
+            keep_subs = override.keep_original_subs
+        elif video.source_type == "bdmv":
+            has_recommended_ext = False
+            for b in bindings:
+                sub_chk = sub_assets_by_id.get(b.subtitle_id)
+                if sub_chk and sub_chk.companion_missing:
+                    continue
+                if b.subtitle_id in sub_video_overrides:
+                    if sub_video_overrides[b.subtitle_id] == video.id:
+                        has_recommended_ext = True
+                        break
+                elif (b.video_id == video.id or b.video_id is None) and b.recommended_enabled:
+                    has_recommended_ext = True
+                    break
+            keep_subs = True if not has_recommended_ext else preset.keep_original_subs
+        else:
+            keep_subs = preset.keep_original_subs
+
+        output_dir = _resolve_output_dir(video, preset, self.settings)
 
         tracks: list[PlannedTrack] = []
         effects_keys: set[str] = set()

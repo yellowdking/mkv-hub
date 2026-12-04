@@ -4,11 +4,11 @@
 
 ## 功能概览
 
-- 文件夹与拖拽批量导入，支持 BDMV/MPLS 与 MakeMKV 输出自动分组匹配
+- 文件夹与拖拽批量导入，支持 BDMV/MPLS 原盘检索与剧集自动分组匹配
 - 字幕编码、语言、双语（`双语优先`）与字体依赖识别
 - 混流前轨道预览与手动覆盖（默认轨、强制轨、语言、名称、字体、轨道顺序）
 - BDInfo 轨道信息解析与 MakeMKV 配置/授权码管理
-- 批量混流队列、重名处理、预设管理与可选 Web 访问密码
+- 批量混流队列、重名处理与可选 Web 访问密码
 
 ## 运行要求
 
@@ -53,8 +53,8 @@ docker compose up -d
 - 端口：`8080`
 - 目录映射：
   - `/config`：应用配置与 MakeMKV 配置（自动初始化 `nocore.mmcp.xml` 与 `settings.conf`）
-  - `/output`：默认输入目录，可直接对接 MakeMKV 输出目录
-  - `/media`：媒体库目录（可作为混流输出目录）
+  - `/media`：固定检索目录（挂载 BDMV 原盘、剧集或视频片源）
+  - `/output`：固定输出目录（混流产物输出目录）
 - 可选环境变量：
   - `APP_PASSWORD`：Web 访问密码（未设置时首次访问可跳过密码设置）
   - `MAKEMKV_KEY`：启动时写入 `/config/settings.conf` 的 MakeMKV Key

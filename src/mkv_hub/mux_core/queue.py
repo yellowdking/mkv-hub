@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+import re
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -10,6 +12,8 @@ from uuid import uuid4
 
 from mkv_hub.contracts import DuplicatePolicy, EpisodePlan, MuxBackend, MuxJob
 
+_MPLS_NAME_RE = re.compile(r"^\d{5}(?:\.(?:mpls|mkv))?$", re.I)
+
 
 def _clamp_concurrency(value: int) -> int:
     return max(1, min(4, int(value)))
@@ -17,6 +21,30 @@ def _clamp_concurrency(value: int) -> int:
 
 def _clone_job(job: MuxJob) -> MuxJob:
     return replace(job)
+
+
+def _resolve_job_title(plan: EpisodePlan, title: str | None = None) -> str:
+    if title is not None:
+        cleaned = title.strip()
+        if cleaned and not _MPLS_NAME_RE.match(cleaned):
+            return cleaned
+
+    out_name = (plan.output_filename or "").strip()
+    if plan.video.source_type == "bdmv":
+        base = out_name[:-4] if out_name.lower().endswith(".mkv") else out_name
+        if base and not _MPLS_NAME_RE.match(base):
+            return base
+        return (
+            plan.video.project_name
+            or plan.video.clean_title
+            or (Path(plan.video.disc_root).name if plan.video.disc_root else "")
+            or base
+            or out_name
+        )
+
+    if _MPLS_NAME_RE.match(out_name) or out_name.lower().endswith(".mpls"):
+        return plan.video.project_name or plan.video.clean_title or out_name
+    return out_name
 
 
 @dataclass(slots=True)
@@ -86,7 +114,7 @@ class MuxQueueManager:
             job_id=jid,
             group_key=group_key if group_key is not None else plan.video.group_key,
             video_id=plan.video.id,
-            title=title if title is not None else plan.output_filename,
+            title=_resolve_job_title(plan, title),
             plan=plan,
             status="waiting",
             progress=0,
@@ -119,7 +147,7 @@ class MuxQueueManager:
                     job_id=jid,
                     group_key=plan.video.group_key,
                     video_id=plan.video.id,
-                    title=plan.output_filename,
+                    title=_resolve_job_title(plan),
                     plan=plan,
                     status="waiting",
                     progress=0,
