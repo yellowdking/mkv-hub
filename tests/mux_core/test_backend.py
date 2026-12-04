@@ -22,9 +22,10 @@ from mkv_hub.mux_core import (
     build_mkvmerge_command,
     detect_tools,
     map_language_label,
+    normalize_audio_codec_label,
     parse_mkvmerge_progress,
 )
-from mkv_hub.mux_core.backend import _select_ui_language
+from mkv_hub.mux_core.backend import _parse_probe_json, _select_ui_language
 
 
 def _sample_video(path: str) -> VideoAsset:
@@ -49,16 +50,163 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(map_language_label("chi", "zh-Hant", ""), "繁体")
         self.assertEqual(map_language_label("chi", "", "繁日双语"), "繁日")
         self.assertEqual(map_language_label("chi", "", "简日字幕"), "简日")
+        self.assertEqual(map_language_label("chi", "", "中日字幕"), "简日")
+        self.assertEqual(map_language_label("chi", "", "中英字幕"), "简英")
+        self.assertEqual(map_language_label("chi", "", "简英"), "简英")
+        self.assertEqual(map_language_label("chi", "", "繁英"), "繁英")
+        self.assertEqual(map_language_label("chi", "", "中韩双语"), "双语")
         self.assertEqual(map_language_label("chi", "", "OP/ED 特效"), "特效")
         self.assertEqual(map_language_label("jpn", "ja", ""), "日语")
         self.assertEqual(map_language_label("eng", "en", ""), "英语")
         self.assertEqual(map_language_label("kor", "ko", ""), "韩语")
         self.assertEqual(map_language_label("und", "", ""), "未知")
 
+        self.assertEqual(normalize_audio_codec_label("TrueHD", 8, "7.1"), "TrueHD.7.1")
+        self.assertEqual(normalize_audio_codec_label("DTS-HD Master Audio", 6, ""), "DTS-HD.MA.5.1")
+        self.assertEqual(normalize_audio_codec_label("E-AC-3", 6, ""), "DDP.5.1")
+        self.assertEqual(normalize_audio_codec_label("AC-3", 6, ""), "DD.5.1")
+        self.assertEqual(normalize_audio_codec_label("FLAC", 2, ""), "FLAC.2.0")
+        self.assertEqual(normalize_audio_codec_label("AAC", 2, ""), "AAC.2.0")
+        self.assertEqual(normalize_audio_codec_label("PCM", 2, ""), "LPCM.2.0")
+
         self.assertEqual(parse_mkvmerge_progress("Progress: 42%"), 42)
         self.assertEqual(parse_mkvmerge_progress("进度：87%"), 87)
         self.assertEqual(parse_mkvmerge_progress("#GUI#progress 100%"), 100)
         self.assertIsNone(parse_mkvmerge_progress("Multiplexing took 1s"))
+
+    def test_probe_json_extracts_video_hdr_compat_core_and_duplicate_subs(self) -> None:
+        payload = {
+            "container": {"type": "Matroska", "properties": {"duration": 1000_000_000}},
+            "tracks": [
+                {
+                    "id": 0,
+                    "type": "video",
+                    "codec": "HEVC",
+                    "properties": {
+                        "pixel_dimensions": "3840x2160",
+                        "color_transfer_characteristics": 16,
+                        "dolby_vision_profile": 7,
+                    },
+                },
+                {
+                    "id": 1,
+                    "type": "audio",
+                    "codec": "TrueHD",
+                    "properties": {"language": "eng", "audio_channels": 8, "default_track": True},
+                },
+                {
+                    "id": 2,
+                    "type": "audio",
+                    "codec": "AC-3",
+                    "properties": {"language": "eng", "audio_channels": 6},
+                },
+                {
+                    "id": 3,
+                    "type": "audio",
+                    "codec": "DTS-HD Master Audio",
+                    "properties": {"language": "jpn", "audio_channels": 6},
+                },
+                {
+                    "id": 4,
+                    "type": "audio",
+                    "codec": "DTS",
+                    "properties": {"language": "jpn", "audio_channels": 2},
+                },
+                {
+                    "id": 5,
+                    "type": "subtitles",
+                    "codec": "HDMV PGS",
+                    "properties": {"language": "chi", "tag_source_id": "4608"},
+                },
+                {
+                    "id": 6,
+                    "type": "subtitles",
+                    "codec": "HDMV PGS",
+                    "properties": {"language": "chi", "tag_source_id": "4608"},
+                },
+                {
+                    "id": 7,
+                    "type": "subtitles",
+                    "codec": "HDMV PGS",
+                    "properties": {"language": "eng", "tag_source_id": "4609"},
+                },
+            ],
+        }
+        probe = _parse_probe_json("movie.mkv", json.dumps(payload))
+        self.assertEqual(probe.resolution, "2160p")
+        self.assertEqual(probe.video_codec, "HEVC")
+        self.assertEqual(probe.hdr_type, "DV")
+
+        by_id = {t.track_id: t for t in probe.tracks}
+        self.assertEqual(by_id[1].codec_label, "TrueHD.7.1")
+        self.assertFalse(by_id[1].is_compat_core)
+        self.assertEqual(by_id[2].codec_label, "DD.5.1")
+        self.assertTrue(by_id[2].is_compat_core)
+        # 6ch DTS-HD MA followed by 2ch DTS commentary must NOT be marked compat core
+        self.assertFalse(by_id[4].is_compat_core)
+        self.assertEqual(by_id[5].tag_source_id, "4608")
+        self.assertFalse(by_id[5].is_duplicate_sub)
+        self.assertTrue(by_id[6].is_duplicate_sub)
+        self.assertFalse(by_id[7].is_duplicate_sub)
+
+    def test_command_builder_emits_track_order_on_reorder_or_multi_tracks(self) -> None:
+        plan = EpisodePlan(
+            video=_sample_video(r"D:\src\ep01.mkv"),
+            output_dir=r"D:\out",
+            output_filename="ep01.mkv",
+            output_path=r"D:\out\ep01.mkv",
+            tracks=[
+                PlannedTrack(
+                    track_key="emb:video:0",
+                    source="embedded",
+                    track_type="video",
+                    source_path=r"D:\src\ep01.mkv",
+                    source_track_id=0,
+                    enabled=True,
+                    language_label="未知",
+                    bcp47="und",
+                    iso639_2="und",
+                ),
+                PlannedTrack(
+                    track_key="ext:s1",
+                    source="external",
+                    track_type="subtitle",
+                    source_path=r"D:\src\ep01.chs.ass",
+                    source_track_id=None,
+                    enabled=True,
+                    language_label="简体",
+                    bcp47="zh-Hans",
+                    iso639_2="chi",
+                    is_default=True,
+                ),
+                PlannedTrack(
+                    track_key="emb:audio:2",
+                    source="embedded",
+                    track_type="audio",
+                    source_path=r"D:\src\ep01.mkv",
+                    source_track_id=2,
+                    enabled=True,
+                    language_label="日语",
+                    bcp47="ja",
+                    iso639_2="jpn",
+                ),
+                PlannedTrack(
+                    track_key="emb:audio:1",
+                    source="embedded",
+                    track_type="audio",
+                    source_path=r"D:\src\ep01.mkv",
+                    source_track_id=1,
+                    enabled=True,
+                    language_label="英语",
+                    bcp47="en",
+                    iso639_2="eng",
+                ),
+            ],
+        )
+        cmd = build_mkvmerge_command(plan, include_ui_language=False)
+        self.assertIn("--track-order", cmd)
+        idx = cmd.index("--track-order")
+        self.assertEqual(cmd[idx + 1], "0:0,1:0,0:2,0:1")
 
     def test_detect_tools_prefers_configured_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
