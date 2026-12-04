@@ -23,57 +23,102 @@ DuplicatePolicy = Literal["rename", "skip", "overwrite"]
 JobStatus = Literal["waiting", "running", "done", "failed", "cancelled"]
 
 LANGUAGE_LABELS: tuple[str, ...] = (
-    "简体",
-    "繁体",
-    "简日",
-    "繁日",
+    "双语",
     "简英",
     "繁英",
-    "日语",
+    "简日",
+    "繁日",
+    "简体",
+    "繁体",
     "英语",
+    "日语",
     "韩语",
-    "双语",
     "特效",
     "未知",
 )
 
 # Maps minimalist UI language label -> (BCP-47, ISO-639-2).
 LANGUAGE_MAPPINGS: dict[str, tuple[str, str]] = {
-    "简体": ("zh-Hans", "chi"),
-    "繁体": ("zh-Hant", "chi"),
-    "简日": ("zh-Hans", "chi"),
-    "繁日": ("zh-Hant", "chi"),
+    "双语": ("zh", "chi"),
     "简英": ("zh-Hans", "chi"),
     "繁英": ("zh-Hant", "chi"),
-    "日语": ("ja", "jpn"),
+    "简日": ("zh-Hans", "chi"),
+    "繁日": ("zh-Hant", "chi"),
+    "简体": ("zh-Hans", "chi"),
+    "繁体": ("zh-Hant", "chi"),
     "英语": ("en", "eng"),
+    "日语": ("ja", "jpn"),
     "韩语": ("ko", "kor"),
-    "双语": ("und", "und"),
     "特效": ("und", "und"),
     "未知": ("und", "und"),
 }
 
+BILINGUAL_LABELS: frozenset[str] = frozenset({"双语", "简英", "繁英", "简日", "繁日"})
+DEFAULT_PRIORITY_KEY = "双语优先"
+
 DEFAULT_PRIORITY_PRESETS: dict[str, list[str]] = {
-    "简日优先": [
-        "简日",
-        "简体",
-        "简英",
-        "繁日",
-        "繁体",
-        "繁英",
+    "双语优先": [
         "双语",
-        "日语",
+        "简英",
+        "简日",
+        "繁英",
+        "繁日",
+        "简体",
+        "繁体",
         "英语",
+        "日语",
         "韩语",
         "特效",
         "未知",
     ],
     "简体优先": [
         "简体",
-        "简日",
         "简英",
+        "简日",
+        "双语",
         "繁体",
+        "繁英",
         "繁日",
+        "日语",
+        "英语",
+        "韩语",
+        "特效",
+        "未知",
+    ],
+    "繁体优先": [
+        "繁体",
+        "繁英",
+        "繁日",
+        "双语",
+        "简体",
+        "简英",
+        "简日",
+        "日语",
+        "英语",
+        "韩语",
+        "特效",
+        "未知",
+    ],
+    "简英优先": [
+        "简英",
+        "双语",
+        "简体",
+        "繁英",
+        "简日",
+        "繁日",
+        "繁体",
+        "英语",
+        "日语",
+        "韩语",
+        "特效",
+        "未知",
+    ],
+    "简日优先": [
+        "简日",
+        "简体",
+        "简英",
+        "繁日",
+        "繁体",
         "繁英",
         "双语",
         "日语",
@@ -108,7 +153,7 @@ SUBTITLE_FORMAT_PRIORITY: tuple[str, ...] = (
 )
 
 VIDEO_EXTENSIONS: frozenset[str] = frozenset(
-    {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".flv", ".webm"}
+    {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".flv", ".webm", ".mpls"}
 )
 SUBTITLE_EXTENSIONS: frozenset[str] = frozenset(
     {".ass", ".ssa", ".srt", ".vtt", ".sup", ".idx"}
@@ -266,6 +311,12 @@ class EmbeddedTrack:
     track_name: str = ""
     is_default: bool = False
     is_forced: bool = False
+    channels: int = 0
+    channel_layout: str = ""
+    codec_label: str = ""
+    tag_source_id: str = ""
+    is_compat_core: bool = False
+    is_duplicate_sub: bool = False
 
 
 @dataclass(slots=True)
@@ -276,6 +327,9 @@ class MediaProbeResult:
     container: str = ""
     duration_ms: int | None = None
     tracks: list[EmbeddedTrack] = field(default_factory=list)
+    resolution: str = ""
+    video_codec: str = ""
+    hdr_type: str = ""
 
 
 @dataclass(slots=True)
@@ -300,6 +354,7 @@ class EpisodeOverride:
     attach_fonts: bool | None = None
     subtitle_video_overrides: dict[str, str | None] = field(default_factory=dict)
     track_overrides: dict[str, TrackOverride] = field(default_factory=dict)
+    track_order: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -321,6 +376,7 @@ class PlannedTrack:
     source_encoding: str | None = None
     needs_transcode: bool = False
     disabled_reason: str | None = None
+    codec_label: str = ""
 
 
 @dataclass(slots=True)
@@ -346,10 +402,11 @@ class MuxPreset:
     keep_original_audio: bool = True
     keep_original_subs: bool = False
     attach_fonts: bool = True
-    default_priority_key: str = "简日优先"
+    default_priority_key: str = "双语优先"
     duplicate_policy: DuplicatePolicy = "rename"
     output_dir: str = ""
     filename_template: str = "{name}"
+    drop_compat_audio: bool = True
 
 
 @dataclass(slots=True)
@@ -362,6 +419,10 @@ class AppSettings:
     default_preset_id: str = "default"
     duplicate_policy: DuplicatePolicy = "rename"
     output_dir: str = ""
+    input_dir: str = ""
+    password_hash: str = ""
+    auth_setup_done: bool = False
+    makemkv_key: str = ""
 
 
 @dataclass(slots=True)
