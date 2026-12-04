@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.cookiejar
 import importlib
 import json
 import os
@@ -19,6 +20,7 @@ from unittest.mock import MagicMock, patch
 
 from mkv_hub.contracts import EmbeddedTrack, MediaProbeResult
 from mkv_hub.mux_core import FakeMuxBackend
+from mkv_hub.ui_app.auth import AuthManager, hash_password, verify_password
 from mkv_hub.ui_app.desktop import extract_drop_paths
 from mkv_hub.ui_app.main import build_parser
 from mkv_hub.ui_app.server import DialogHandlers, create_http_server, list_filesystem
@@ -609,6 +611,235 @@ class UiAppApiAndStateTest(unittest.TestCase):
         ):
             posix_res = list_filesystem("/", include_files=True)
         self.assertEqual([e["name"] for e in posix_res["entries"]], ["data", "media"])
+
+        # Preferred input_dir via settings becomes default browse dir and first root.
+        status, _ = self.client.request(
+            "POST", "/api/settings", {"input_dir": str(browse_root)}
+        )
+        self.assertEqual(status, 200)
+        status, pref_res = self.client.request("GET", "/api/fs/list")
+        self.assertEqual(status, 200)
+        self.assertEqual(pref_res["current_path"], str(browse_root.resolve()))
+        self.assertEqual(pref_res["roots"][0]["path"], str(browse_root.resolve()))
+
+    def test_auth_lifecycle_setup_login_cookie_and_app_password(self) -> None:
+        hashed = hash_password("pass123")
+        self.assertTrue(hashed.startswith("pbkdf2_sha256$200000$"))
+        self.assertTrue(verify_password("pass123", hashed))
+        self.assertFalse(verify_password("wrong", hashed))
+
+        jar = http.cookiejar.CookieJar()
+        cookie_opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(jar)
+        )
+        plain_opener = urllib.request.build_opener()
+
+        def req(
+            method: str,
+            path: str,
+            payload: dict | None = None,
+            *,
+            opener: urllib.request.OpenerDirector = cookie_opener,
+        ) -> tuple[int, dict, dict[str, str]]:
+            data = json.dumps(payload).encode("utf-8") if payload is not None else None
+            headers = {"Content-Type": "application/json"} if data is not None else {}
+            request = urllib.request.Request(
+                f"{self.client.base_url}{path}",
+                data=data,
+                headers=headers,
+                method=method,
+            )
+            try:
+                with opener.open(request, timeout=5) as resp:
+                    hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                    return resp.status, json.loads(resp.read().decode("utf-8")), hdrs
+            except urllib.error.HTTPError as exc:
+                body = exc.read().decode("utf-8")
+                hdrs = {k.lower(): v for k, v in exc.headers.items()}
+                exc.close()
+                return exc.code, (json.loads(body) if body else {}), hdrs
+
+        # Initial status: no password configured, setup pending.
+        st, auth_status, _ = req("GET", "/api/auth/status", opener=plain_opener)
+        self.assertEqual(st, 200)
+        self.assertFalse(auth_status["auth_required"])
+        self.assertTrue(auth_status["authenticated"])
+        self.assertTrue(auth_status["setup_pending"])
+
+        # Empty password without skip is rejected.
+        st, _, _ = req("POST", "/api/auth/setup", {"password": "", "skip": False})
+        self.assertEqual(st, 400)
+
+        # Setup password sets cookie and enables auth.
+        st, setup_res, setup_hdrs = req(
+            "POST", "/api/auth/setup", {"password": "secret", "skip": False}
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(setup_res["ok"])
+        self.assertIn("mkv_hub_session=", setup_hdrs.get("set-cookie", ""))
+        self.assertIn("HttpOnly", setup_hdrs.get("set-cookie", ""))
+
+        # Unauthenticated requests to protected APIs fail with 401.
+        for method, path, body in (
+            ("GET", "/api/state", None),
+            ("GET", "/api/settings", None),
+            ("POST", "/api/auth/setup", {"password": "hack", "skip": False}),
+        ):
+            st_u, err_u, _ = req(method, path, body, opener=plain_opener)
+            self.assertEqual(st_u, 401)
+            self.assertTrue(err_u.get("auth_required"))
+
+        # Static assets and health remain accessible.
+        st_html, _ = self.client.get_raw("/")
+        self.assertEqual(st_html, 200)
+        st_h, _, _ = req("GET", "/api/health", opener=plain_opener)
+        self.assertEqual(st_h, 200)
+
+        # Wrong password login returns 401.
+        st_bad, _, _ = req(
+            "POST", "/api/auth/login", {"password": "wrong"}, opener=plain_opener
+        )
+        self.assertEqual(st_bad, 401)
+
+        # Valid cookie accesses state without exposing password_hash.
+        st_state, state_res, _ = req("GET", "/api/state")
+        self.assertEqual(st_state, 200)
+        self.assertNotIn("password_hash", state_res["settings"])
+        self.assertTrue(state_res["auth"]["auth_required"])
+        self.assertTrue(state_res["auth"]["authenticated"])
+        self.assertFalse(state_res["auth"]["setup_pending"])
+
+        # Save old cookie value, then change password via /api/settings -> invalidates old cookie.
+        old_cookie = f"mkv_hub_session={next(c.value for c in jar if c.name == 'mkv_hub_session')}"
+        st_pw, pw_state, _ = req("POST", "/api/settings", {"password": "new_secret"})
+        self.assertEqual(st_pw, 200)
+        self.assertNotIn("password_hash", pw_state["settings"])
+
+        old_req = urllib.request.Request(
+            f"{self.client.base_url}/api/state",
+            headers={"Cookie": old_cookie},
+            method="GET",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            plain_opener.open(old_req, timeout=5)
+        self.assertEqual(ctx.exception.code, 401)
+        ctx.exception.close()
+
+        # Logout clears cookie.
+        st_out, _, out_hdrs = req("POST", "/api/auth/logout", {})
+        self.assertEqual(st_out, 200)
+        self.assertIn("Max-Age=0", out_hdrs.get("set-cookie", ""))
+
+        # Re-login with new password and clear password.
+        st_in, _, _ = req("POST", "/api/auth/login", {"password": "new_secret"})
+        self.assertEqual(st_in, 200)
+        st_clr, clr_state, _ = req("POST", "/api/settings", {"clear_password": True})
+        self.assertEqual(st_clr, 200)
+        self.assertFalse(clr_state["auth"]["auth_required"])
+        self.assertFalse(clr_state["auth"]["setup_pending"])
+
+        # APP_PASSWORD env fallback on fresh service, overridden once cleared.
+        with patch.dict(os.environ, {"APP_PASSWORD": "env_secret", "SESSION_COOKIE_SECURE": "1"}):
+            env_service = AppService(
+                backend=self.backend,
+                use_mock=True,
+                config_path=self.root / "env_config.json",
+            )
+            try:
+                self.assertTrue(env_service.is_auth_required())
+                env_status = env_service.get_auth_status()
+                self.assertTrue(env_status["auth_required"])
+                self.assertFalse(env_status["setup_pending"])
+                self.assertTrue(env_service.verify_login("env_secret"))
+                self.assertIn("Secure", env_service.build_set_cookie_header())
+                env_service.update_settings({"clear_password": True})
+                self.assertFalse(env_service.is_auth_required())
+            finally:
+                env_service.shutdown()
+
+    def test_bdinfo_track_order_preset_drop_compat_and_makemkv_key(self) -> None:
+        status, state = self.client.request(
+            "POST", "/api/import", {"paths": [str(self.media_dir)]}
+        )
+        self.assertEqual(status, 200)
+        vid1 = state["groups"][0]["videos"][0]["id"]
+
+        bdinfo_raw = (
+            "Disc Title: Demo BluRay Vol 1\n"
+            "AUDIO:\n"
+            "Codec                           Language        Bitrate         Description\n"
+            "-----                           --------        -------         -----------\n"
+            "DTS-HD Master Audio             Japanese        2100 kbps       2.0 / 48 kHz / 24-bit\n"
+            "SUBTITLES:\n"
+            "Codec                           Language        Bitrate         Description\n"
+            "-----                           --------        -------         -----------\n"
+            "Presentation Graphics           English         30 kbps         Commentary\n"
+        )
+        status, state = self.client.request(
+            "POST",
+            "/api/episode/bdinfo",
+            {"video_id": vid1, "raw_text": bdinfo_raw},
+        )
+        self.assertEqual(status, 200)
+        plan1 = state["plans_by_video"][vid1]
+        self.assertEqual(plan1["output_filename"], "Demo BluRay Vol 1.mkv")
+        emb_audio = next(
+            t for t in plan1["tracks"] if t["source"] == "embedded" and t["track_type"] == "audio"
+        )
+        self.assertEqual(emb_audio["language_label"], "日语")
+        self.assertIn("DTS-HD", emb_audio["track_name"])
+        self.assertTrue(emb_audio["codec_label"])
+
+        # Track reordering via track_order.
+        reversed_keys = [t["track_key"] for t in reversed(plan1["tracks"])]
+        status, state = self.client.request(
+            "POST",
+            "/api/episode/override",
+            {"video_id": vid1, "track_order": reversed_keys},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [t["track_key"] for t in state["plans_by_video"][vid1]["tracks"]],
+            reversed_keys,
+        )
+
+        # Preset with drop_compat_audio=False.
+        status, state = self.client.request(
+            "POST",
+            "/api/presets",
+            {
+                "name": "保留兼容",
+                "drop_compat_audio": False,
+                "output_dir": str(self.out_dir),
+            },
+        )
+        self.assertEqual(status, 200)
+        created = next(p for p in state["presets"] if p["name"] == "保留兼容")
+        self.assertFalse(created["drop_compat_audio"])
+        self.assertEqual(created["default_priority_key"], "双语优先")
+
+        # MakeMKV manual key + refresh.
+        status, mk_res = self.client.request(
+            "POST", "/api/makemkv/key", {"key": "T-ManualKey123456789012345"}
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(mk_res["ok"])
+        self.assertTrue(mk_res["state"]["makemkv_key_configured"])
+        conf_text = (self.root / "settings.conf").read_text(encoding="utf-8")
+        self.assertIn("T-ManualKey123456789012345", conf_text)
+
+        with patch(
+            "mkv_hub.ui_app.state.refresh_makemkv_beta_key",
+            return_value="T-RefreshedKey123456789012",
+        ):
+            status, mk_ref = self.client.request(
+                "POST", "/api/makemkv/key", {"action": "refresh"}
+            )
+        self.assertEqual(status, 200)
+        self.assertTrue(mk_ref["ok"])
+        self.assertEqual(
+            mk_ref["state"]["settings"]["makemkv_key"], "T-RefreshedKey123456789012"
+        )
 
 
 if __name__ == "__main__":
