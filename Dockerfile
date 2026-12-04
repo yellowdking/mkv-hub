@@ -27,7 +27,8 @@ ENV PYTHONUNBUFFERED=1 \
     MKV_HUB_HOST=0.0.0.0 \
     MKV_HUB_PORT=8080 \
     MKV_HUB_CONFIG=/config/config.json \
-    MKV_HUB_MEDIA_DIR=/media
+    MKV_HUB_INPUT_DIR=/output \
+    MKV_HUB_MEDIA_DIR=/output
 
 VOLUME ["/config", "/media", "/output"]
 EXPOSE 8080

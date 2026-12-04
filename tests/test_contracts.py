@@ -6,21 +6,39 @@ import unittest
 
 from mkv_hub import __version__
 from mkv_hub.contracts import (
+    BILINGUAL_LABELS,
+    DEFAULT_PRIORITY_KEY,
     DEFAULT_PRIORITY_PRESETS,
     LANGUAGE_LABELS,
     LANGUAGE_MAPPINGS,
     SUBTITLE_FORMAT_PRIORITY,
+    VIDEO_EXTENSIONS,
     AppSettings,
+    EmbeddedTrack,
+    EpisodeOverride,
     EpisodePlan,
+    MediaProbeResult,
     MuxJob,
     MuxPreset,
+    PlannedTrack,
     SubtitleBinding,
 )
 
 
 class ContractsSmokeTest(unittest.TestCase):
     def test_version_and_language_mappings_complete(self) -> None:
-        self.assertEqual(__version__, "0.2.0")
+        self.assertEqual(__version__, "0.3.0")
+        self.assertEqual(
+            LANGUAGE_LABELS,
+            ("双语", "简英", "繁英", "简日", "繁日", "简体", "繁体", "英语", "日语", "韩语", "特效", "未知"),
+        )
+        self.assertEqual(LANGUAGE_MAPPINGS["双语"], ("zh", "chi"))
+        self.assertEqual(
+            BILINGUAL_LABELS,
+            frozenset({"双语", "简英", "繁英", "简日", "繁日"}),
+        )
+        self.assertEqual(DEFAULT_PRIORITY_KEY, "双语优先")
+        self.assertIn(".mpls", VIDEO_EXTENSIONS)
         for label in LANGUAGE_LABELS:
             self.assertIn(label, LANGUAGE_MAPPINGS)
             bcp47, iso639_2 = LANGUAGE_MAPPINGS[label]
@@ -28,19 +46,55 @@ class ContractsSmokeTest(unittest.TestCase):
             self.assertTrue(iso639_2)
 
     def test_priority_presets_cover_all_labels(self) -> None:
+        preset_keys = list(DEFAULT_PRIORITY_PRESETS.keys())
+        self.assertEqual(preset_keys[0], "双语优先")
+        for required in ("双语优先", "简体优先", "繁体优先", "简英优先", "简日优先", "繁日优先"):
+            self.assertIn(required, DEFAULT_PRIORITY_PRESETS)
         for preset_name, order in DEFAULT_PRIORITY_PRESETS.items():
             self.assertEqual(
                 set(order),
                 set(LANGUAGE_LABELS),
                 f"Preset {preset_name} missing or extra labels",
             )
+            self.assertEqual(len(order), len(LANGUAGE_LABELS))
         self.assertEqual(SUBTITLE_FORMAT_PRIORITY[0], ".ass")
 
     def test_core_dataclasses_instantiate(self) -> None:
-        preset = MuxPreset(id="default", name="默认")
+        preset = MuxPreset(id="default", name="双语优先")
         settings = AppSettings()
+        emb = EmbeddedTrack(track_id=0, track_type="audio")
+        probe = MediaProbeResult(path="movie.mkv")
+        ovr = EpisodeOverride(video_id="v1")
+        planned = PlannedTrack(
+            track_key="emb:audio:0",
+            source="embedded",
+            track_type="audio",
+            source_path="movie.mkv",
+            source_track_id=0,
+            enabled=True,
+            language_label="英语",
+            bcp47="en",
+            iso639_2="eng",
+        )
         self.assertEqual(preset.duplicate_policy, "rename")
+        self.assertEqual(preset.default_priority_key, "双语优先")
+        self.assertTrue(preset.drop_compat_audio)
         self.assertEqual(settings.concurrency, 1)
+        self.assertEqual(settings.input_dir, "")
+        self.assertEqual(settings.password_hash, "")
+        self.assertFalse(settings.auth_setup_done)
+        self.assertEqual(settings.makemkv_key, "")
+        self.assertEqual(emb.channels, 0)
+        self.assertEqual(emb.channel_layout, "")
+        self.assertEqual(emb.codec_label, "")
+        self.assertEqual(emb.tag_source_id, "")
+        self.assertFalse(emb.is_compat_core)
+        self.assertFalse(emb.is_duplicate_sub)
+        self.assertEqual(probe.resolution, "")
+        self.assertEqual(probe.video_codec, "")
+        self.assertEqual(probe.hdr_type, "")
+        self.assertEqual(ovr.track_order, [])
+        self.assertEqual(planned.codec_label, "")
         self.assertIsNotNone(SubtitleBinding)
         self.assertIsNotNone(EpisodePlan)
         self.assertIsNotNone(MuxJob)

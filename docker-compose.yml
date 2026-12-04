@@ -13,4 +13,6 @@ services:
       - TZ=Asia/Shanghai
       # - PUID=1000
       # - PGID=1000
+      # - APP_PASSWORD=
+      # - MAKEMKV_KEY=
     restart: unless-stopped

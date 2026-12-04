@@ -37,7 +37,8 @@ class DockerAssetsTest(unittest.TestCase):
             "MKV_HUB_HOST=0.0.0.0",
             "MKV_HUB_PORT=8080",
             "MKV_HUB_CONFIG=/config/config.json",
-            "MKV_HUB_MEDIA_DIR=/media",
+            "MKV_HUB_INPUT_DIR=/output",
+            "MKV_HUB_MEDIA_DIR=/output",
         ):
             self.assertIn(env_pair, text)
         self.assertIn('VOLUME ["/config", "/media", "/output"]', text)
@@ -56,11 +57,25 @@ class DockerAssetsTest(unittest.TestCase):
         text = raw.decode("utf-8")
         self.assertTrue(text.startswith("#!/bin/sh\n"))
         self.assertIn("mkdir -p /config /media /output", text)
-        self.assertIn("PUID", text)
-        self.assertIn("PGID", text)
-        self.assertIn('chown -R "${PUID}:${PGID}" /config', text)
-        self.assertIn('exec gosu "${PUID}:${PGID}" "$@"', text)
-        self.assertIn('exec "$@"', text)
+        for token in (
+            "/config/nocore.mmcp.xml",
+            "+sel:all,-sel:core",
+            "/config/settings.conf",
+            'app_DataDir="/config/data"',
+            'app_DefaultSelectionString="+sel:all,-sel:core"',
+            'app_DestinationDir="/output"',
+            'app_DestinationType="2"',
+            'app_UpdateEnable="0"',
+            "/config/.MakeMKV",
+            "MAKEMKV_KEY",
+            "app_Key",
+            "PUID",
+            "PGID",
+            'chown -R "${PUID}:${PGID}" /config',
+            'exec gosu "${PUID}:${PGID}" "$@"',
+            'exec "$@"',
+        ):
+            self.assertIn(token, text)
 
     def test_dockerignore_excludes_non_runtime_paths(self) -> None:
         lines = {
@@ -95,6 +110,8 @@ class DockerAssetsTest(unittest.TestCase):
         self.assertIn("TZ=Asia/Shanghai", text)
         self.assertIn("PUID", text)
         self.assertIn("PGID", text)
+        self.assertIn("APP_PASSWORD", text)
+        self.assertIn("MAKEMKV_KEY", text)
         self.assertIn("restart: unless-stopped", text)
 
     def test_ci_workflow_has_test_and_docker_smoke_jobs(self) -> None:
@@ -110,13 +127,27 @@ class DockerAssetsTest(unittest.TestCase):
         self.assertIn("127.0.0.1:18080:8080", text)
         for token in (
             "/api/health",
+            "/api/auth/status",
+            "/api/auth/setup",
+            "/api/auth/login",
+            "clear_password",
+            "CookieJar",
+            "401",
             "/api/state",
+            "双语优先",
+            "input_dir",
+            "/config/nocore.mmcp.xml",
+            "/config/settings.conf",
             "mkvmerge_available",
             "已就绪",
             "/api/fs/list",
+            "/output/Show",
+            "Demo.01.chs.eng.ass",
+            "/media/Out",
             "/api/import",
             "/api/queue/start",
             "gb18030",
+            "::error title=Docker smoke failure::",
         ):
             self.assertIn(token, text)
 
@@ -168,7 +199,19 @@ class DockerAssetsTest(unittest.TestCase):
 
     def test_readme_documents_docker_usage(self) -> None:
         text = _read_text("README.md")
-        for token in ("docker run", "docker compose", "8080", "/config", "/media", "/output"):
+        for token in (
+            "docker run",
+            "docker compose",
+            "8080",
+            "/config",
+            "/media",
+            "/output",
+            "APP_PASSWORD",
+            "MAKEMKV_KEY",
+            "双语优先",
+            "BDInfo",
+            "MakeMKV",
+        ):
             self.assertIn(token, text)
 
 
