@@ -18,6 +18,7 @@
       </nav>
       <div class="topbar-right">
         <button type="button" id="tool-status-pill" class="status-pill">检测中</button>
+        <button type="button" id="btn-logout" class="btn small hidden">退出</button>
       </div>
     </header>
 
@@ -68,6 +69,7 @@
                   <span id="ep-conflict-badge" class="badge danger hidden">重名</span>
                 </div>
                 <div class="inspector-actions">
+                  <button type="button" id="btn-ep-bdinfo" class="btn">BDInfo</button>
                   <button type="button" id="btn-ep-preview" class="btn">预览</button>
                   <button type="button" id="btn-ep-reset" class="btn">重置</button>
                   <button type="button" id="btn-group-sync" class="btn">应用到全组</button>
@@ -95,6 +97,7 @@
                       <th>轨道名</th>
                       <th>默认</th>
                       <th>强制</th>
+                      <th>顺序</th>
                       <th>状态</th>
                     </tr>
                   </thead>
@@ -164,6 +167,7 @@
                 <label class="toggle-chip"><input type="checkbox" id="preset-keep-audio"><span>保留原音轨</span></label>
                 <label class="toggle-chip"><input type="checkbox" id="preset-keep-subs"><span>保留原字幕</span></label>
                 <label class="toggle-chip"><input type="checkbox" id="preset-attach-fonts"><span>挂载字体</span></label>
+                <label class="toggle-chip"><input type="checkbox" id="preset-drop-compat"><span>过滤兼容音轨</span></label>
               </div>
             </div>
             <div class="form-actions">
@@ -205,10 +209,31 @@
               </select>
             </label>
             <label class="field full-span">
+              <span>输入目录</span>
+              <div class="input-row">
+                <input type="text" id="set-input-dir" class="input" placeholder="选择输入目录">
+                <button type="button" id="btn-set-input-browse" class="btn">浏览</button>
+              </div>
+            </label>
+            <label class="field full-span">
               <span>输出目录</span>
               <div class="input-row">
                 <input type="text" id="set-output-dir" class="input" placeholder="选择输出目录">
                 <button type="button" id="btn-set-browse" class="btn">浏览</button>
+              </div>
+            </label>
+            <label class="field full-span">
+              <span>访问密码</span>
+              <div class="input-row">
+                <input type="password" id="set-password" class="input" placeholder="留空不修改">
+                <button type="button" id="btn-clear-password" class="btn danger">清除密码</button>
+              </div>
+            </label>
+            <label class="field full-span">
+              <span>MakeMKV 密钥</span>
+              <div class="input-row">
+                <input type="text" id="set-makemkv-key" class="input" placeholder="MakeMKV 密钥">
+                <button type="button" id="btn-refresh-makemkv-key" class="btn">更新</button>
               </div>
             </label>
           </div>
@@ -264,6 +289,40 @@
       <div class="modal-foot">
         <button type="button" id="btn-fs-cancel" class="btn">取消</button>
         <button type="button" id="btn-fs-confirm" class="btn primary">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- BDInfo 弹窗 -->
+  <div id="bdinfo-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card wide">
+      <div class="modal-head">
+        <span>BDInfo</span>
+      </div>
+      <div class="modal-body">
+        <textarea id="bdinfo-textarea" class="input bdinfo-textarea" rows="10" placeholder="粘贴 BDInfo"></textarea>
+      </div>
+      <div class="modal-foot">
+        <button type="button" id="btn-bdinfo-cancel" class="btn">取消</button>
+        <button type="button" id="btn-bdinfo-apply" class="btn primary">应用</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 登录/密码设置弹窗 -->
+  <div id="auth-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span id="auth-modal-title">登录</span>
+      </div>
+      <div class="modal-body">
+        <input type="password" id="input-auth-password" class="input" placeholder="密码">
+        <div id="auth-error" class="badge danger hidden"></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" id="btn-auth-skip" class="btn hidden">跳过</button>
+        <button type="button" id="btn-auth-save" class="btn primary hidden">保存</button>
+        <button type="button" id="btn-auth-login" class="btn primary hidden">登录</button>
       </div>
     </div>
   </div>
