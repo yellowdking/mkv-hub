@@ -42,6 +42,16 @@ const SOURCE_LABELS = {
   external: "外挂",
 };
 
+const SOURCE_ICONS = {
+  bdmv: '<svg class="ui-icon source-kind-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><circle cx="12" cy="12" r="3"></circle></svg>',
+  iso: '<svg class="ui-icon source-kind-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><circle cx="12" cy="12" r="3"></circle></svg>',
+  folder: '<svg class="ui-icon source-kind-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>',
+  video: '<svg class="ui-icon source-kind-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"></rect><polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"></polygon></svg>',
+};
+
+const FOLDER_ENTRY_ICON =
+  '<svg class="ui-icon fs-entry-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>';
+
 const SUB_EXTS = new Set([".ass", ".ssa", ".srt", ".vtt", ".sup", ".idx", ".sub"]);
 
 const PREF_PREFIX = "mkvhub.";
@@ -586,11 +596,19 @@ function renderMediaSources() {
     const top = document.createElement("div");
     top.className = "source-top";
 
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "source-title-wrap";
+    titleWrap.insertAdjacentHTML(
+      "beforeend",
+      SOURCE_ICONS[src.kind] || SOURCE_ICONS.video
+    );
+
     const name = document.createElement("span");
     name.className = "source-name";
     name.textContent = src.name;
     name.title = src.name;
-    top.appendChild(name);
+    titleWrap.appendChild(name);
+    top.appendChild(titleWrap);
 
     const badge = document.createElement("span");
     badge.className =
@@ -1110,7 +1128,7 @@ function renderInspector() {
       if (vCodec) specItems.push(vCodec);
       if (plan.hdr_type) specItems.push(plan.hdr_type);
       const specBadge = document.createElement("span");
-      specBadge.className = "badge codec-badge";
+      specBadge.className = "badge codec-badge video-spec-badge";
       const specLabel = specItems.length ? specItems.join(" · ") : "视频";
       specBadge.textContent = specLabel;
       specBadge.title = specLabel;
@@ -1167,6 +1185,7 @@ function renderInspector() {
       const track = audioTracks[idx];
       const tr = document.createElement("tr");
       if (!track.enabled) tr.classList.add("disabled-row");
+      else if (track.is_default) tr.classList.add("is-default-row");
 
       // Col 1: 保留
       const tdKeep = document.createElement("td");
@@ -1241,6 +1260,7 @@ function renderInspector() {
       const track = subTracks[idx];
       const tr = document.createElement("tr");
       if (!track.enabled) tr.classList.add("disabled-row");
+      else if (track.is_default) tr.classList.add("is-default-row");
 
       // Col 1: 保留
       const tdKeep = document.createElement("td");
@@ -1276,7 +1296,7 @@ function renderInspector() {
       const fmt = inferSubFormat(track);
       if (fmt) {
         const fmtBadge = document.createElement("span");
-        fmtBadge.className = "badge codec-badge";
+        fmtBadge.className = "badge codec-badge sub-codec-badge";
         fmtBadge.textContent = fmt;
         srcWrap.appendChild(fmtBadge);
       }
@@ -1428,7 +1448,7 @@ function renderQueue() {
 
   for (const job of queue) {
     const card = document.createElement("div");
-    card.className = "queue-card";
+    card.className = `queue-card status-${job.status || "waiting"}`;
 
     const top = document.createElement("div");
     top.className = "queue-top";
@@ -1725,15 +1745,17 @@ function renderFsEntries(entries) {
     row.className = "fs-entry";
 
     if (entry.is_dir) {
-      const tag = document.createElement("span");
-      tag.className = "badge";
-      tag.textContent = "目录";
-      row.appendChild(tag);
+      row.insertAdjacentHTML("beforeend", FOLDER_ENTRY_ICON);
 
       const name = document.createElement("span");
       name.className = "fs-entry-name";
       name.textContent = entry.name;
       row.appendChild(name);
+
+      const tag = document.createElement("span");
+      tag.className = "badge";
+      tag.textContent = "目录";
+      row.appendChild(tag);
 
       row.addEventListener("click", () => {
         loadFsList(entry.path).catch((err) => showToast(err.message));
