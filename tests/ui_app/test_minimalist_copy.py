@@ -169,6 +169,9 @@ class MinimalistCopyComplianceTest(unittest.TestCase):
         self.assertEqual(html_text.count('class="section-resizer"'), 3)
         self.assertIn("flex-shrink: 0;", css_text)
         self.assertIn("table-layout: fixed;", css_text)
+        self.assertIn("viewport-fit=cover", html_text)
+        self.assertIn("@media (max-width: 768px)", css_text)
+        self.assertIn("100dvh", css_text)
 
 
 if __name__ == "__main__":

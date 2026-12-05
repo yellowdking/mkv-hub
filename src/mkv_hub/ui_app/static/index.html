@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>mkv-hub</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
@@ -90,8 +90,9 @@
         <div id="workbench-split" class="workbench-split">
           <aside id="source-pane" class="source-pane">
             <div id="source-section" class="source-section">
-              <div class="pane-head">
+              <div class="pane-head collapsible-head" data-collapse-target="source-section" data-collapse-key="sources">
                 <div class="head-left">
+                  <span class="chevron source-chevron">▾</span>
                   <svg class="ui-icon muted-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><circle cx="12" cy="12" r="2.5"></circle></svg>
                   <span>片源</span>
                   <span id="media-source-count" class="badge">0</span>
