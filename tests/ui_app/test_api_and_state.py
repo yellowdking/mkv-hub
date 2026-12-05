@@ -1211,6 +1211,82 @@ class UiAppApiAndStateTest(unittest.TestCase):
                 "Encrypted Disc Title.mkv",
             )
 
+    def test_verbatim_mkv_language_tags_override_and_ready_status(self) -> None:
+        self.backend._probe_map[str(self.ep1)] = MediaProbeResult(
+            path=str(self.ep1),
+            container="Matroska",
+            resolution="1080p",
+            video_codec="AVC",
+            duration_ms=1440000,
+            tracks=[
+                EmbeddedTrack(0, "video", "AVC", is_default=True),
+                EmbeddedTrack(1, "audio", "DTS-HD MA", "eng", "英语", is_default=True),
+                EmbeddedTrack(2, "audio", "AC-3", "und", "未知", is_default=False),
+                EmbeddedTrack(3, "subtitle", "HDMV PGS", "chi", "简体", is_default=False),
+                EmbeddedTrack(4, "subtitle", "HDMV PGS", "fr-CA", "法语", is_default=False),
+            ],
+        )
+        status, state = self.client.request(
+            "POST", "/api/import", {"paths": [str(self.media_dir)], "replace": True}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(state["tools"]["status_text"], "就绪")
+        codes = {item["code"] for item in state["mkv_languages"]}
+        for expected in ("und", "chi", "zh-Hans", "zh-Hant", "eng", "jpn", "yue"):
+            self.assertIn(expected, codes)
+
+        vid1 = state["groups"][0]["videos"][0]["id"]
+        vid2 = state["groups"][0]["videos"][1]["id"]
+        tracks1 = {
+            t["track_key"]: t for t in state["plans_by_video"][vid1]["tracks"]
+        }
+        # Verbatim tag preservation: "chi" stays "chi" (never forced to "zh-Hans"), "und" stays "und", "fr-CA" stays "fr-CA"
+        self.assertEqual(tracks1["emb:audio:1"]["language_tag"], "eng")
+        self.assertEqual(tracks1["emb:audio:1"]["language_display"], "英语 (eng)")
+        self.assertEqual(tracks1["emb:audio:2"]["language_tag"], "und")
+        self.assertEqual(tracks1["emb:audio:2"]["language_display"], "未定义 (und)")
+        self.assertEqual(tracks1["emb:subtitle:3"]["language_tag"], "chi")
+        self.assertEqual(tracks1["emb:subtitle:3"]["language_display"], "中文 (chi)")
+        self.assertEqual(tracks1["emb:subtitle:4"]["language_tag"], "fr-CA")
+        self.assertEqual(tracks1["emb:subtitle:4"]["language_display"], "法语 (fr-CA)")
+
+        status_pv, pv = self.client.request("GET", f"/api/episode/preview?video_id={vid1}")
+        self.assertEqual(status_pv, 200)
+        self.assertIn("3:chi", pv["command"])
+        self.assertIn("4:fr-CA", pv["command"])
+
+        # User overrides audio:1 language tag via MKVToolNix selector -> propagates to preview & group sync
+        status_ov, state_ov = self.client.request(
+            "POST",
+            "/api/episode/override",
+            {
+                "video_id": vid1,
+                "track": {"track_key": "emb:audio:1", "language": "zh-Hant"},
+            },
+        )
+        self.assertEqual(status_ov, 200)
+        updated_a1 = next(
+            t
+            for t in state_ov["plans_by_video"][vid1]["tracks"]
+            if t["track_key"] == "emb:audio:1"
+        )
+        self.assertEqual(updated_a1["language_tag"], "zh-Hant")
+        self.assertEqual(updated_a1["language_display"], "中文 (繁体) (zh-Hant)")
+
+        group_key = state_ov["groups"][0]["group_key"]
+        status_sync, state_sync = self.client.request(
+            "POST",
+            "/api/group/sync",
+            {"group_key": group_key, "source_video_id": vid1},
+        )
+        self.assertEqual(status_sync, 200)
+        synced_a2 = next(
+            t
+            for t in state_sync["plans_by_video"][vid2]["tracks"]
+            if t["track_key"] == "emb:audio:1"
+        )
+        self.assertEqual(synced_a2["language_tag"], "zh-Hant")
+
 
 if __name__ == "__main__":
     unittest.main()

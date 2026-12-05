@@ -63,8 +63,6 @@ REQUIRED_CORE_LABELS: tuple[str, ...] = (
     "退出",
     "访问密码",
     "BDInfo",
-    "检索目录",
-    "输出目录",
     "MakeMKV 密钥",
     "保存应用",
     "更新免费码",
@@ -134,8 +132,10 @@ class MinimalistCopyComplianceTest(unittest.TestCase):
                 f"Forbidden term found in UI visible copy: {term}",
             )
 
-        # Presets UI was removed in v0.4.0.
+        # Presets UI was removed in v0.4.0; fixed dirs & default-priority UI removed in v0.5.2.
         self.assertNotIn("预设", visible_html)
+        for hidden_label in ("检索目录", "输出目录", "默认轨"):
+            self.assertNotIn(hidden_label, visible_html)
 
         # Disallow version advertising like v0.1.0 or v103.0 in visible UI copy.
         version_hits = re.findall(r"\bv\d+\.\d+(?:\.\d+)?\b", combined, re.IGNORECASE)
@@ -152,6 +152,16 @@ class MinimalistCopyComplianceTest(unittest.TestCase):
             self.assertIn(label, html_text, f"Missing required label: {label}")
         self.assertNotIn("chk-drop-compat", html_text)
         self.assertNotIn("set-drop-compat", html_text)
+        for removed_id in (
+            "set-input-dir",
+            "set-output-dir",
+            "select-priority",
+            "set-priority",
+            "set-mkvmerge-path",
+            "btn-detect-tools",
+            "ep-output-dir-hint",
+        ):
+            self.assertNotIn(removed_id, html_text)
         self.assertIn('id="splitter-main"', html_text)
         self.assertIn('id="splitter-left"', html_text)
         self.assertIn('id="btn-collapse-sidebar"', html_text)

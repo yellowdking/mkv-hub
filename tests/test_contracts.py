@@ -24,12 +24,15 @@ from mkv_hub.contracts import (
     PlannedTrack,
     SubtitleBinding,
     VideoAsset,
+    format_mkv_language_display,
+    mkv_tag_to_iso639_2,
+    normalize_mkv_language_tag,
 )
 
 
 class ContractsSmokeTest(unittest.TestCase):
     def test_version_and_language_mappings_complete(self) -> None:
-        self.assertEqual(__version__, "0.5.1")
+        self.assertEqual(__version__, "0.5.2")
         self.assertEqual(
             LANGUAGE_LABELS,
             (
@@ -61,6 +64,22 @@ class ContractsSmokeTest(unittest.TestCase):
         self.assertEqual(BILINGUAL_LABELS, frozenset({"双语"}))
         self.assertEqual(DEFAULT_PRIORITY_KEY, "双语优先")
         self.assertIn(".mpls", VIDEO_EXTENSIONS)
+        self.assertEqual(normalize_mkv_language_tag("chi", "zh"), "chi")
+        self.assertEqual(normalize_mkv_language_tag("chi", "zh-Hans"), "zh-Hans")
+        self.assertEqual(normalize_mkv_language_tag("chi", "zh-hant"), "zh-Hant")
+        self.assertEqual(normalize_mkv_language_tag("chi", "zh-tw"), "zh-TW")
+        self.assertEqual(normalize_mkv_language_tag("eng", "en"), "eng")
+        self.assertEqual(normalize_mkv_language_tag("eng", "en-us"), "en-US")
+        self.assertEqual(normalize_mkv_language_tag("chi", "yue"), "yue")
+        self.assertEqual(normalize_mkv_language_tag("und", "und"), "und")
+        self.assertEqual(normalize_mkv_language_tag("tlh", ""), "tlh")
+        self.assertEqual(mkv_tag_to_iso639_2("zh-Hans"), "chi")
+        self.assertEqual(mkv_tag_to_iso639_2("en-US"), "eng")
+        self.assertEqual(format_mkv_language_display("chi"), "中文 (chi)")
+        self.assertEqual(format_mkv_language_display("zh-Hans"), "中文 (简体) (zh-Hans)")
+        self.assertEqual(format_mkv_language_display("und"), "未定义 (und)")
+        self.assertEqual(format_mkv_language_display("fr-CA"), "法语 (fr-CA)")
+        self.assertEqual(format_mkv_language_display("tlh"), "tlh")
         for label in LANGUAGE_LABELS:
             self.assertIn(label, LANGUAGE_MAPPINGS)
             bcp47, iso639_2 = LANGUAGE_MAPPINGS[label]

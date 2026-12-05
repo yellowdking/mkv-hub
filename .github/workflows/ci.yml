@@ -186,7 +186,7 @@ jobs:
           assert code == 200, code
           tools = state["tools"]
           assert tools["mkvmerge_available"] is True, tools
-          assert tools["status_text"] == "已就绪", tools
+          assert tools["status_text"] == "就绪", tools
           assert state.get("fixed_dirs") is True, state
           assert state["settings"]["input_dir"] == "/media", state["settings"]
           assert state["settings"]["output_dir"] == "/output", state["settings"]
@@ -523,6 +523,8 @@ jobs:
           assert len(bdmv_videos) == 1 and bdmv_videos[0]["is_default"] is True, bdmv_videos
           assert len(bdmv_audios) >= 1 and bdmv_audios[0]["is_default"] is True, bdmv_audios
           assert bdmv_audios[0]["language_label"] == "西班牙语", bdmv_audios
+          assert bdmv_audios[0]["language_tag"] == "spa", bdmv_audios
+          assert bdmv_audios[0]["language_display"] == "西班牙语 (spa)", bdmv_audios
           assert all(t["track_name"] == "" for t in bdmv_plan["tracks"]), bdmv_plan["tracks"]
           print("Docker smoke passed:", out_path, bdmv_plan["output_filename"], track_types)
           PY
