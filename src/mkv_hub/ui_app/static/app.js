@@ -477,23 +477,7 @@ function renderTopbar() {
   badge.classList.toggle("hidden", activeCount === 0);
 }
 
-function populatePrioritySelect(selectEl, selectedKey) {
-  const priorities = state.data?.priority_keys || [];
-  selectEl.innerHTML = "";
-  for (const key of priorities) {
-    const opt = document.createElement("option");
-    opt.value = key;
-    opt.textContent = key;
-    if (key === selectedKey) {
-      opt.selected = true;
-    }
-    selectEl.appendChild(opt);
-  }
-}
-
 function renderToolbarControls() {
-  const prioKey = state.data?.settings?.default_priority_key || "双语优先";
-  populatePrioritySelect($("select-priority"), prioKey);
   $("btn-start-mux").disabled = !(state.data?.videos?.length > 0);
 }
 
@@ -527,7 +511,7 @@ function renderPending() {
 
     const lang = document.createElement("span");
     lang.className = "badge";
-    lang.textContent = item.language_label || "未知";
+    lang.textContent = item.language_display || item.language_tag || "und";
     row.appendChild(lang);
 
     const sel = document.createElement("select");
@@ -918,20 +902,29 @@ function buildOrderControls(vid, allTracks, typeTracks, idxInType, tr, tbody) {
   return orderBox;
 }
 
-function buildLangSelect(vid, track, languages) {
+function buildLangSelect(vid, track, mkvLanguages) {
   const selLang = document.createElement("select");
   selLang.className = "select lang-select";
-  for (const label of languages) {
+  const currentTag = track.language_tag || "und";
+  const hasCurrent = mkvLanguages.some((item) => item.code === currentTag);
+  if (!hasCurrent && currentTag) {
+    const customOpt = document.createElement("option");
+    customOpt.value = currentTag;
+    customOpt.textContent = track.language_display || currentTag;
+    customOpt.selected = true;
+    selLang.appendChild(customOpt);
+  }
+  for (const item of mkvLanguages) {
     const opt = document.createElement("option");
-    opt.value = label;
-    opt.textContent = label;
-    if (label === track.language_label) {
+    opt.value = item.code;
+    opt.textContent = item.label;
+    if (item.code === currentTag) {
       opt.selected = true;
     }
     selLang.appendChild(opt);
   }
   selLang.addEventListener("change", () =>
-    patchTrack(vid, track.track_key, { language_label: selLang.value })
+    patchTrack(vid, track.track_key, { language: selLang.value })
   );
   return selLang;
 }
@@ -1061,17 +1054,6 @@ function renderInspector() {
   const settings = state.data?.settings || {};
   $("input-ep-output-name").value = ov.output_name ?? plan.output_filename;
 
-  const outDir = plan.output_dir || settings.output_dir || "";
-  const outHint = $("ep-output-dir-hint");
-  if (outDir) {
-    outHint.textContent = outDir;
-    outHint.title = plan.output_path || outDir;
-    outHint.classList.remove("hidden");
-  } else {
-    outHint.textContent = "";
-    outHint.classList.add("hidden");
-  }
-
   $("chk-keep-audio").checked =
     ov.keep_original_audio ?? settings.keep_original_audio ?? true;
   $("chk-keep-subs").checked =
@@ -1079,7 +1061,7 @@ function renderInspector() {
   $("chk-attach-fonts").checked =
     ov.attach_fonts ?? settings.attach_fonts ?? false;
 
-  const languages = state.data?.language_labels || [];
+  const mkvLanguages = state.data?.mkv_languages || [];
   const allTracks = plan.tracks || [];
   const videoTracks = allTracks.filter((t) => t.track_type === "video");
   const audioTracks = allTracks.filter((t) => t.track_type === "audio");
@@ -1219,7 +1201,7 @@ function renderInspector() {
 
       // Col 4: 语言
       const tdLang = document.createElement("td");
-      tdLang.appendChild(buildLangSelect(vid, track, languages));
+      tdLang.appendChild(buildLangSelect(vid, track, mkvLanguages));
       tr.appendChild(tdLang);
 
       // Col 5: 轨道名
@@ -1314,7 +1296,7 @@ function renderInspector() {
 
       // Col 4: 语言
       const tdLang = document.createElement("td");
-      tdLang.appendChild(buildLangSelect(vid, track, languages));
+      tdLang.appendChild(buildLangSelect(vid, track, mkvLanguages));
       tr.appendChild(tdLang);
 
       // Col 5: 轨道名
@@ -1557,25 +1539,13 @@ function renderSettings() {
   const s = state.data?.settings || {};
   const tools = state.data?.tools || {};
   const auth = state.data?.auth || {};
-  const fixedDirs = Boolean(state.data?.fixed_dirs);
 
-  const inInput = $("set-input-dir");
-  const outInput = $("set-output-dir");
-  inInput.value = s.input_dir || "";
-  outInput.value = s.output_dir || "";
-  inInput.readOnly = fixedDirs;
-  outInput.readOnly = fixedDirs;
-  $("btn-set-input-browse").classList.toggle("hidden", fixedDirs);
-  $("btn-set-browse").classList.toggle("hidden", fixedDirs);
-
-  populatePrioritySelect($("set-priority"), s.default_priority_key || "双语优先");
   $("set-concurrency").value = String(s.concurrency || 1);
   $("set-duplicate").value = s.duplicate_policy || "rename";
   $("set-keep-audio").checked = Boolean(s.keep_original_audio ?? true);
   $("set-keep-subs").checked = Boolean(s.keep_original_subs ?? true);
   $("set-attach-fonts").checked = Boolean(s.attach_fonts ?? false);
 
-  $("set-mkvmerge-path").value = s.mkvmerge_path || tools.mkvmerge_path || "";
   $("set-password").value = "";
   $("btn-clear-password").disabled = !auth.auth_required;
 
@@ -1679,7 +1649,7 @@ async function openPreviewModal(videoId) {
       const cells = [
         TYPE_LABELS[t.track_type] || t.track_type,
         SOURCE_LABELS[t.source] || t.source,
-        t.language_label || "-",
+        t.language_display || t.language_tag || "-",
         t.track_name || "-",
         t.is_default ? "是" : "-",
         t.is_forced ? "是" : "-",
@@ -1939,17 +1909,6 @@ function bindEvents() {
     }
   });
 
-  $("select-priority").addEventListener("change", async (e) => {
-    try {
-      const res = await api("/api/settings", "POST", {
-        default_priority_key: e.target.value,
-      });
-      applyState(res.data);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
   $("btn-clear").addEventListener("click", async () => {
     try {
       const res = await api("/api/clear", "POST", {});
@@ -2096,40 +2055,6 @@ function bindEvents() {
     }
   });
 
-  $("btn-set-input-browse").addEventListener("click", async () => {
-    try {
-      const res = await api("/api/dialog/output_dir", "POST", {});
-      if (res.data.supported && res.data.path) {
-        $("set-input-dir").value = res.data.path;
-      } else if (!res.data.supported) {
-        await openFsModal({
-          mode: "output_dir",
-          browseKind: "media",
-          targetInputId: "set-input-dir",
-        });
-      }
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  $("btn-set-browse").addEventListener("click", async () => {
-    try {
-      const res = await api("/api/dialog/output_dir", "POST", {});
-      if (res.data.supported && res.data.path) {
-        $("set-output-dir").value = res.data.path;
-      } else if (!res.data.supported) {
-        await openFsModal({
-          mode: "output_dir",
-          browseKind: "output",
-          targetInputId: "set-output-dir",
-        });
-      }
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
   $("btn-fs-close").addEventListener("click", closeFsModal);
   $("btn-fs-cancel").addEventListener("click", closeFsModal);
   $("btn-fs-up").addEventListener("click", () => {
@@ -2174,18 +2099,6 @@ function bindEvents() {
         }
         closeFsModal();
       }
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  $("btn-detect-tools").addEventListener("click", async () => {
-    try {
-      await api("/api/settings", "POST", {
-        mkvmerge_path: $("set-mkvmerge-path").value.trim(),
-      });
-      const res = await api("/api/state");
-      applyState(res.data);
     } catch (err) {
       showToast(err.message);
     }
@@ -2339,15 +2252,11 @@ function bindEvents() {
   $("btn-save-settings").addEventListener("click", async () => {
     try {
       const payload = {
-        mkvmerge_path: $("set-mkvmerge-path").value.trim(),
-        default_priority_key: $("set-priority").value,
         concurrency: Number($("set-concurrency").value || 1),
         duplicate_policy: $("set-duplicate").value,
         keep_original_audio: $("set-keep-audio").checked,
         keep_original_subs: $("set-keep-subs").checked,
         attach_fonts: $("set-attach-fonts").checked,
-        input_dir: $("set-input-dir").value.trim(),
-        output_dir: $("set-output-dir").value.trim(),
       };
       const rawMkKey = $("set-makemkv-key").value.trim();
       if (rawMkKey) {

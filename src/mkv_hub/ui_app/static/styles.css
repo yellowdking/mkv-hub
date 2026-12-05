@@ -539,7 +539,9 @@ select.select,
 }
 
 select.select::-ms-expand,
-.select::-ms-expand {
+.select::-ms-expand,
+select.select::picker-icon,
+.select::picker-icon {
   display: none;
 }
 
@@ -1404,7 +1406,7 @@ input[type="checkbox"]:not(.switch-input):disabled {
 }
 
 .col-w-lang {
-  width: 128px;
+  width: 176px;
 }
 
 .col-w-name {
@@ -1821,6 +1823,13 @@ input[type="checkbox"]:not(.switch-input):disabled {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.status-only-row {
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--border-subtle);
 }
 
 .field-status {
