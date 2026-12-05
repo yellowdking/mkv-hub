@@ -58,6 +58,217 @@ LANGUAGE_MAPPINGS: dict[str, tuple[str, str]] = {
 BILINGUAL_LABELS: frozenset[str] = frozenset({"双语"})
 DEFAULT_PRIORITY_KEY = "双语优先"
 
+MKV_LANGUAGE_CATALOG: tuple[tuple[str, str], ...] = (
+    ("und", "未定义 (und)"),
+    ("chi", "中文 (chi)"),
+    ("zh-Hans", "中文 (简体) (zh-Hans)"),
+    ("zh-Hant", "中文 (繁体) (zh-Hant)"),
+    ("zh-CN", "中文 (中国) (zh-CN)"),
+    ("zh-TW", "中文 (台湾) (zh-TW)"),
+    ("zh-HK", "中文 (香港) (zh-HK)"),
+    ("yue", "粤语 (yue)"),
+    ("cmn", "普通话 (cmn)"),
+    ("nan", "闽南语 (nan)"),
+    ("eng", "英语 (eng)"),
+    ("en-US", "英语 (美国) (en-US)"),
+    ("en-GB", "英语 (英国) (en-GB)"),
+    ("jpn", "日语 (jpn)"),
+    ("kor", "韩语 (kor)"),
+    ("fra", "法语 (fra)"),
+    ("deu", "德语 (deu)"),
+    ("spa", "西班牙语 (spa)"),
+    ("es-419", "西班牙语 (拉美) (es-419)"),
+    ("rus", "俄语 (rus)"),
+    ("ita", "意大利语 (ita)"),
+    ("por", "葡萄牙语 (por)"),
+    ("pt-BR", "葡萄牙语 (巴西) (pt-BR)"),
+    ("tha", "泰语 (tha)"),
+    ("vie", "越南语 (vie)"),
+    ("ind", "印尼语 (ind)"),
+    ("msa", "马来语 (msa)"),
+    ("tgl", "他加禄语 (tgl)"),
+    ("mya", "缅甸语 (mya)"),
+    ("khm", "高棉语 (khm)"),
+    ("hin", "印地语 (hin)"),
+    ("tam", "泰米尔语 (tam)"),
+    ("tel", "泰卢固语 (tel)"),
+    ("ben", "孟加拉语 (ben)"),
+    ("ara", "阿拉伯语 (ara)"),
+    ("fas", "波斯语 (fas)"),
+    ("heb", "希伯来语 (heb)"),
+    ("tur", "土耳其语 (tur)"),
+    ("nld", "荷兰语 (nld)"),
+    ("pol", "波兰语 (pol)"),
+    ("swe", "瑞典语 (swe)"),
+    ("dan", "丹麦语 (dan)"),
+    ("nor", "挪威语 (nor)"),
+    ("fin", "芬兰语 (fin)"),
+    ("isl", "冰岛语 (isl)"),
+    ("ces", "捷克语 (ces)"),
+    ("hun", "匈牙利语 (hun)"),
+    ("ron", "罗马尼亚语 (ron)"),
+    ("ell", "希腊语 (ell)"),
+    ("ukr", "乌克兰语 (ukr)"),
+    ("bul", "保加利亚语 (bul)"),
+    ("hrv", "克罗地亚语 (hrv)"),
+    ("srp", "塞尔维亚语 (srp)"),
+    ("slk", "斯洛伐克语 (slk)"),
+    ("cat", "加泰罗尼亚语 (cat)"),
+    ("lat", "拉丁语 (lat)"),
+    ("zxx", "无语言内容 (zxx)"),
+    ("mul", "多语言 (mul)"),
+)
+
+MKV_LANGUAGE_DISPLAY_MAP: dict[str, str] = dict(MKV_LANGUAGE_CATALOG)
+
+_ISO639_1_TO_2: dict[str, str] = {
+    "zh": "chi",
+    "en": "eng",
+    "ja": "jpn",
+    "ko": "kor",
+    "fr": "fra",
+    "de": "deu",
+    "es": "spa",
+    "ru": "rus",
+    "it": "ita",
+    "pt": "por",
+    "th": "tha",
+    "vi": "vie",
+    "id": "ind",
+    "ms": "msa",
+    "tl": "tgl",
+    "my": "mya",
+    "km": "khm",
+    "hi": "hin",
+    "ta": "tam",
+    "te": "tel",
+    "bn": "ben",
+    "ar": "ara",
+    "fa": "fas",
+    "he": "heb",
+    "tr": "tur",
+    "nl": "nld",
+    "pl": "pol",
+    "sv": "swe",
+    "da": "dan",
+    "no": "nor",
+    "nb": "nob",
+    "nn": "nno",
+    "fi": "fin",
+    "is": "isl",
+    "cs": "ces",
+    "hu": "hun",
+    "ro": "ron",
+    "el": "ell",
+    "uk": "ukr",
+    "bg": "bul",
+    "hr": "hrv",
+    "sr": "srp",
+    "sk": "slk",
+    "ca": "cat",
+    "la": "lat",
+}
+
+_ISO639_2_ALIASES: dict[str, str] = {
+    "zho": "chi",
+    "fre": "fra",
+    "ger": "deu",
+    "dut": "nld",
+    "cze": "ces",
+    "gre": "ell",
+    "rum": "ron",
+    "may": "msa",
+    "per": "fas",
+    "bur": "mya",
+    "ice": "isl",
+}
+
+_BASE_LANGUAGE_NAMES: dict[str, str] = {
+    code: label.rsplit(" (", 1)[0]
+    for code, label in MKV_LANGUAGE_CATALOG
+    if "-" not in code and code not in ("und", "zxx", "mul")
+}
+
+
+def _canonical_bcp47_casing(tag: str) -> str:
+    parts = [p for p in tag.replace("_", "-").strip().split("-") if p]
+    if not parts:
+        return "und"
+    out = [parts[0].lower()]
+    for sub in parts[1:]:
+        if len(sub) == 4 and sub.isalpha():
+            out.append(sub.capitalize())
+        elif len(sub) == 2 and sub.isalpha():
+            out.append(sub.upper())
+        else:
+            out.append(sub)
+    return "-".join(out)
+
+
+def _normalize_single_code(code: str) -> str:
+    cleaned = code.replace("_", "-").strip()
+    if not cleaned:
+        return "und"
+    if "-" in cleaned:
+        return _canonical_bcp47_casing(cleaned)
+    low = cleaned.lower()
+    if low == "und":
+        return "und"
+    if low in _ISO639_1_TO_2:
+        return _ISO639_1_TO_2[low]
+    if low in _ISO639_2_ALIASES:
+        return _ISO639_2_ALIASES[low]
+    return low
+
+
+def normalize_mkv_language_tag(language: str, language_ietf: str = "") -> str:
+    """Normalize probed or user-supplied ISO 639 / BCP 47 tag while preserving subtags verbatim."""
+    ietf = (language_ietf or "").replace("_", "-").strip()
+    iso = (language or "").replace("_", "-").strip()
+
+    if ietf and ietf.lower() != "und":
+        if "-" in ietf:
+            return _canonical_bcp47_casing(ietf)
+        ietf_low = ietf.lower()
+        if len(ietf_low) == 3 and ietf_low != iso.lower():
+            return _ISO639_2_ALIASES.get(ietf_low, ietf_low)
+
+    if iso and iso.lower() != "und":
+        return _normalize_single_code(iso)
+
+    if ietf and ietf.lower() != "und":
+        return _normalize_single_code(ietf)
+
+    return "und"
+
+
+def mkv_tag_to_iso639_2(tag: str) -> str:
+    """Derive a 3-letter ISO 639-2 code for a normalized MKV language tag."""
+    norm = _normalize_single_code(tag)
+    if norm in ("yue", "cmn", "nan", "wuu"):
+        return "chi"
+    base = norm.split("-", 1)[0].lower()
+    if base in _ISO639_1_TO_2:
+        return _ISO639_1_TO_2[base]
+    if base in _ISO639_2_ALIASES:
+        return _ISO639_2_ALIASES[base]
+    if len(base) == 3:
+        return base
+    return "und"
+
+
+def format_mkv_language_display(tag: str) -> str:
+    """Format an MKV language tag in MKVToolNix display style, preserving unknown tags verbatim."""
+    norm = normalize_mkv_language_tag(tag)
+    if norm in MKV_LANGUAGE_DISPLAY_MAP:
+        return MKV_LANGUAGE_DISPLAY_MAP[norm]
+    if "-" in norm:
+        base_iso = mkv_tag_to_iso639_2(norm)
+        base_name = _BASE_LANGUAGE_NAMES.get(base_iso)
+        if base_name:
+            return f"{base_name} ({norm})"
+    return norm
+
 DEFAULT_PRIORITY_PRESETS: dict[str, list[str]] = {
     "双语优先": [
         "双语",
@@ -323,6 +534,7 @@ class TrackOverride:
     """Field-level user overrides for a single planned track."""
 
     enabled: bool | None = None
+    language: str | None = None
     language_label: str | None = None
     track_name: str | None = None
     is_default: bool | None = None

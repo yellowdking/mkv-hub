@@ -31,10 +31,13 @@ from mkv_hub.contracts import (
     ToolStatus,
     TrackOverride,
     VideoAsset,
+    mkv_tag_to_iso639_2,
+    normalize_mkv_language_tag,
 )
 from mkv_hub.mux_core.backend import (
     MkvmergeBackend,
     build_mkvmerge_command,
+    map_language_label,
     normalize_audio_codec_label,
 )
 from mkv_hub.mux_core.config import ConfigStore, default_output_dir
@@ -580,14 +583,19 @@ class MuxCore:
             else:
                 enabled = default_enabled
 
-            language_label = (
-                t_ovr.language_label
-                if t_ovr and t_ovr.language_label is not None
-                else emb.language_label
-            )
-            bcp47, iso639_2 = _resolve_language_codes(
-                language_label, emb.language, emb.language
-            )
+            if t_ovr and t_ovr.language is not None:
+                bcp47 = normalize_mkv_language_tag(t_ovr.language)
+                iso639_2 = mkv_tag_to_iso639_2(bcp47)
+                language_label = map_language_label(iso639_2, bcp47, "")
+            elif t_ovr and t_ovr.language_label is not None:
+                language_label = t_ovr.language_label
+                bcp47, iso639_2 = _resolve_language_codes(
+                    language_label, emb.language, emb.language
+                )
+            else:
+                bcp47 = normalize_mkv_language_tag(emb.language)
+                iso639_2 = mkv_tag_to_iso639_2(bcp47)
+                language_label = emb.language_label
             track_name = (
                 t_ovr.track_name
                 if t_ovr and t_ovr.track_name is not None
@@ -666,16 +674,24 @@ class MuxCore:
                 else:
                     enabled = binding.recommended_enabled
 
-            language_label = (
-                t_ovr.language_label
-                if t_ovr and t_ovr.language_label is not None
-                else binding.analysis.language_label
-            )
-            bcp47, iso639_2 = _resolve_language_codes(
-                language_label,
-                binding.analysis.bcp47,
-                binding.analysis.iso639_2,
-            )
+            if t_ovr and t_ovr.language is not None:
+                bcp47 = normalize_mkv_language_tag(t_ovr.language)
+                iso639_2 = mkv_tag_to_iso639_2(bcp47)
+                language_label = map_language_label(iso639_2, bcp47, "")
+            elif t_ovr and t_ovr.language_label is not None:
+                language_label = t_ovr.language_label
+                bcp47, iso639_2 = _resolve_language_codes(
+                    language_label,
+                    binding.analysis.bcp47,
+                    binding.analysis.iso639_2,
+                )
+            else:
+                language_label = binding.analysis.language_label
+                bcp47, iso639_2 = _resolve_language_codes(
+                    language_label,
+                    binding.analysis.bcp47,
+                    binding.analysis.iso639_2,
+                )
             track_name = (
                 t_ovr.track_name if t_ovr and t_ovr.track_name is not None else ""
             )
@@ -869,13 +885,12 @@ class MuxCore:
                     elif t_ovr is None or t_ovr.enabled is None:
                         cloned.enabled = src_match.enabled
 
-                    if t_ovr is None or t_ovr.language_label is None:
+                    if t_ovr is None or (
+                        t_ovr.language is None and t_ovr.language_label is None
+                    ):
                         cloned.language_label = src_match.language_label
-                        cloned.bcp47, cloned.iso639_2 = _resolve_language_codes(
-                            src_match.language_label,
-                            src_match.bcp47,
-                            src_match.iso639_2,
-                        )
+                        cloned.bcp47 = src_match.bcp47
+                        cloned.iso639_2 = src_match.iso639_2
 
                     if t_ovr is None or t_ovr.track_name is None:
                         cloned.track_name = src_match.track_name
@@ -891,7 +906,13 @@ class MuxCore:
                 if t_ovr is not None:
                     if t_ovr.enabled is not None and cloned.disabled_reason != "缺少 .sub":
                         cloned.enabled = t_ovr.enabled
-                    if t_ovr.language_label is not None:
+                    if t_ovr.language is not None:
+                        cloned.bcp47 = normalize_mkv_language_tag(t_ovr.language)
+                        cloned.iso639_2 = mkv_tag_to_iso639_2(cloned.bcp47)
+                        cloned.language_label = map_language_label(
+                            cloned.iso639_2, cloned.bcp47, ""
+                        )
+                    elif t_ovr.language_label is not None:
                         cloned.language_label = t_ovr.language_label
                         cloned.bcp47, cloned.iso639_2 = _resolve_language_codes(
                             t_ovr.language_label,

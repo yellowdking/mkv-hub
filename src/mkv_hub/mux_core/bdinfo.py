@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import re
 
+from mkv_hub.contracts import normalize_mkv_language_tag
 from mkv_hub.mux_core.backend import map_language_label, normalize_audio_codec_label
 
 _BDINFO_LANG_MAP: dict[str, tuple[str, str]] = {
@@ -22,6 +23,12 @@ _BDINFO_LANG_MAP: dict[str, tuple[str, str]] = {
     "french": ("fra", "法语"),
     "german": ("deu", "德语"),
     "russian": ("rus", "俄语"),
+    "italian": ("ita", "未知"),
+    "portuguese": ("por", "未知"),
+    "thai": ("tha", "未知"),
+    "vietnamese": ("vie", "未知"),
+    "arabic": ("ara", "未知"),
+    "hindi": ("hin", "未知"),
     "undetermined": ("und", "未知"),
 }
 
@@ -51,6 +58,7 @@ class BDInfoTrack:
     language: str
     language_label: str
     track_name: str
+    language_code: str = "und"
     description: str = ""
     bitrate: str = ""
     channels: str = ""
@@ -71,7 +79,7 @@ class ParsedBDInfo:
     subtitle_tracks: list[BDInfoTrack] = field(default_factory=list)
 
 
-def _map_bdinfo_language(raw_lang: str, description: str = "") -> str:
+def _resolve_bdinfo_language(raw_lang: str, description: str = "") -> tuple[str, str]:
     lang_clean = raw_lang.strip()
     desc_low = description.lower()
     key = lang_clean.lower()
@@ -85,14 +93,15 @@ def _map_bdinfo_language(raw_lang: str, description: str = "") -> str:
         iso, default_label = _BDINFO_LANG_MAP[lookup_key]
         if lookup_key == "chinese":
             if any(tok in desc_low for tok in ("traditional", "hant", "cht", "big5", "繁")):
-                return "繁体"
+                return "zh-Hant", "繁体"
             if any(tok in desc_low for tok in ("simplified", "hans", "chs", "简")):
-                return "简体"
+                return "zh-Hans", "简体"
         mapped = map_language_label(iso, "", description)
-        return mapped if mapped != "未知" else default_label
+        return iso, (mapped if mapped != "未知" else default_label)
 
+    norm_code = normalize_mkv_language_tag(lang_clean) if len(lang_clean) <= 8 else "und"
     mapped = map_language_label(lang_clean, "", description)
-    return mapped
+    return norm_code, mapped
 
 
 def _parse_video_line(line: str) -> tuple[str, str, str]:
@@ -166,7 +175,7 @@ def _parse_audio_line(line: str) -> BDInfoTrack | None:
 
     m_ch = _CHANNEL_RE.search(description) or _CHANNEL_RE.search(line)
     channels = m_ch.group(1) if m_ch else ""
-    lang_label = _map_bdinfo_language(language, description)
+    lang_code, lang_label = _resolve_bdinfo_language(language, description)
     codec_label = normalize_audio_codec_label(codec, channel_layout=channels)
     track_name = codec_label or codec
     desc_low = description.lower()
@@ -181,6 +190,7 @@ def _parse_audio_line(line: str) -> BDInfoTrack | None:
         language=language,
         language_label=lang_label,
         track_name=track_name,
+        language_code=lang_code,
         description=description,
         bitrate=bitrate,
         channels=channels,
@@ -208,7 +218,7 @@ def _parse_subtitle_line(line: str) -> BDInfoTrack | None:
             desc_parts.append(col)
     description = " / ".join(desc_parts)
     is_forced = "forced" in description.lower() or "forced" in language.lower()
-    lang_label = _map_bdinfo_language(language, description)
+    lang_code, lang_label = _resolve_bdinfo_language(language, description)
     track_name = description.strip()
 
     return BDInfoTrack(
@@ -216,6 +226,7 @@ def _parse_subtitle_line(line: str) -> BDInfoTrack | None:
         language=language,
         language_label=lang_label,
         track_name=track_name,
+        language_code=lang_code,
         description=description,
         bitrate=bitrate,
         is_forced=is_forced,

@@ -25,6 +25,7 @@ from mkv_hub.contracts import (
     PlannedTrack,
     ToolStatus,
     TrackType,
+    normalize_mkv_language_tag,
 )
 
 WINDOWS_DEFAULT_MKVMERGE_PATHS: tuple[str, ...] = (
@@ -676,11 +677,7 @@ def _parse_probe_json(video_path: str, raw_json: str) -> MediaProbeResult:
         language = str(props.get("language") or "und")
         language_ietf = str(props.get("language_ietf") or "")
         track_name = str(props.get("track_name") or "")
-        effective_lang = (
-            language_ietf
-            if language_ietf and language_ietf.lower() != "und"
-            else language
-        )
+        effective_lang = normalize_mkv_language_tag(language, language_ietf)
         tag_source_id = _extract_tag_source_id(raw_track, props)
 
         channels = 0

@@ -18,6 +18,7 @@ from mkv_hub.contracts import (
     DEFAULT_PRIORITY_KEY,
     DEFAULT_PRIORITY_PRESETS,
     LANGUAGE_LABELS,
+    MKV_LANGUAGE_CATALOG,
     VIDEO_EXTENSIONS,
     AppSettings,
     DuplicatePolicy,
@@ -37,6 +38,8 @@ from mkv_hub.contracts import (
     ToolStatus,
     TrackOverride,
     VideoAsset,
+    format_mkv_language_display,
+    normalize_mkv_language_tag,
 )
 from mkv_hub.mux_core import (
     ConfigStore,
@@ -115,6 +118,8 @@ _LEGACY_PRIORITY_KEYS: dict[str, str] = {
     "繁日优先": "双语优先",
     "繁英优先": "双语优先",
 }
+
+_VALID_LANG_TAG_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
 
 
 def _valid_priority_key(value: Any) -> str:
@@ -969,11 +974,23 @@ class AppService:
                         if track_patch["enabled"] is None
                         else bool(track_patch["enabled"])
                     )
+                if "language" in track_patch:
+                    raw_lang = track_patch["language"]
+                    if raw_lang is None:
+                        t_ov.language = None
+                    else:
+                        cleaned_lang = str(raw_lang).replace("_", "-").strip()
+                        if not cleaned_lang or not _VALID_LANG_TAG_RE.match(cleaned_lang):
+                            raise ValueError("无效语言")
+                        t_ov.language = normalize_mkv_language_tag(cleaned_lang)
+                        t_ov.language_label = None
                 if "language_label" in track_patch:
                     lang = track_patch["language_label"]
                     if lang is not None and lang not in LANGUAGE_LABELS:
                         raise ValueError("无效语言")
                     t_ov.language_label = lang
+                    if lang is not None:
+                        t_ov.language = None
                 if "track_name" in track_patch:
                     name = track_patch["track_name"]
                     t_ov.track_name = None if name is None else str(name)
@@ -1030,6 +1047,9 @@ class AppService:
             for bd_track, emb_track in zip(parsed.audio_tracks, emb_audio):
                 key = f"emb:audio:{emb_track.track_id}"
                 t_ov = override.track_overrides.setdefault(key, TrackOverride())
+                bd_code = getattr(bd_track, "language_code", "und") or "und"
+                if bd_code != "und" or normalize_mkv_language_tag(emb_track.language) == "und":
+                    t_ov.language = bd_code
                 if bd_track.language_label in LANGUAGE_LABELS and (
                     bd_track.language_label != "未知"
                     or emb_track.language_label == "未知"
@@ -1041,6 +1061,9 @@ class AppService:
             for bd_track, emb_track in zip(parsed.subtitle_tracks, emb_subs):
                 key = f"emb:subtitle:{emb_track.track_id}"
                 t_ov = override.track_overrides.setdefault(key, TrackOverride())
+                bd_code = getattr(bd_track, "language_code", "und") or "und"
+                if bd_code != "und" or normalize_mkv_language_tag(emb_track.language) == "und":
+                    t_ov.language = bd_code
                 if bd_track.language_label in LANGUAGE_LABELS and (
                     bd_track.language_label != "未知"
                     or emb_track.language_label == "未知"
@@ -1152,6 +1175,10 @@ class AppService:
                 return self.get_state()
 
             source_ov = self._overrides_by_video.get(source_video_id)
+            source_has_lang_tag = bool(
+                source_ov
+                and any(ov.language is not None for ov in source_ov.track_overrides.values())
+            )
             if source_ov is not None:
                 for target_plan in target_plans:
                     t_ov = self._overrides_by_video.setdefault(
@@ -1194,11 +1221,19 @@ class AppService:
                         if old_track is not None and old_track.enabled != track.enabled:
                             t_ov.enabled = track.enabled
                             changed = True
-                    if t_ov.language_label is None and (
+                    if t_ov.language is None and t_ov.language_label is None and (
                         old_track is not None
-                        and old_track.language_label != track.language_label
+                        and (
+                            old_track.bcp47 != track.bcp47
+                            or old_track.language_label != track.language_label
+                        )
                     ):
-                        t_ov.language_label = track.language_label
+                        if source_has_lang_tag and old_track.bcp47 != track.bcp47:
+                            t_ov.language = normalize_mkv_language_tag(
+                                track.iso639_2, track.bcp47
+                            )
+                        else:
+                            t_ov.language_label = track.language_label
                         changed = True
                     if t_ov.track_name is None and (
                         old_track is not None and old_track.track_name != track.track_name
@@ -1465,6 +1500,10 @@ class AppService:
                 "makemkv_key_kind": classify_makemkv_key(eff_key, source=eff_source),
                 "priority_keys": list(DEFAULT_PRIORITY_PRESETS.keys()),
                 "language_labels": list(LANGUAGE_LABELS),
+                "mkv_languages": [
+                    {"code": code, "label": label}
+                    for code, label in MKV_LANGUAGE_CATALOG
+                ],
                 "videos": videos_summary,
                 "groups": [self._serialize_group(g) for g in self._report.groups],
                 "pending_subtitles": [
@@ -1490,7 +1529,7 @@ class AppService:
             "ffmpeg_available": status.ffmpeg_available,
             "ffmpeg_path": status.ffmpeg_path,
             "desktop_open_supported": is_desktop_open_supported(),
-            "status_text": "已就绪" if status.mkvmerge_available else "缺少 mkvmerge",
+            "status_text": "就绪" if status.mkvmerge_available else "缺少 mkvmerge",
         }
 
     @staticmethod
@@ -1584,6 +1623,9 @@ class AppService:
     def _serialize_binding(
         binding: SubtitleBinding, sub_asset: Any | None = None
     ) -> dict[str, Any]:
+        lang_tag = normalize_mkv_language_tag(
+            binding.analysis.iso639_2, binding.analysis.bcp47
+        )
         return {
             "subtitle_id": binding.subtitle_id,
             "video_id": binding.video_id,
@@ -1597,6 +1639,8 @@ class AppService:
             ),
             "path": binding.analysis.path,
             "language_label": binding.analysis.language_label,
+            "language_tag": lang_tag,
+            "language_display": format_mkv_language_display(lang_tag),
             "candidates": [
                 {"video_id": c.video_id, "score": c.score}
                 for c in binding.candidates
@@ -1605,6 +1649,7 @@ class AppService:
 
     @staticmethod
     def _serialize_track(track: PlannedTrack) -> dict[str, Any]:
+        lang_tag = normalize_mkv_language_tag(track.iso639_2, track.bcp47)
         return {
             "track_key": track.track_key,
             "source": track.source,
@@ -1614,6 +1659,8 @@ class AppService:
             "source_track_id": track.source_track_id,
             "enabled": track.enabled,
             "language_label": track.language_label,
+            "language_tag": lang_tag,
+            "language_display": format_mkv_language_display(lang_tag),
             "track_name": track.track_name,
             "is_default": track.is_default,
             "is_forced": track.is_forced,
