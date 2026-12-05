@@ -621,6 +621,9 @@ function renderMediaSources() {
           replace: true,
         });
         applyState(res.data);
+        if (window.matchMedia("(max-width: 768px)").matches) {
+          $("project-card")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
       } catch (err) {
         showToast(err.message);
       }
@@ -941,20 +944,31 @@ function buildTrackNameInput(vid, track) {
   return inpName;
 }
 
-function buildDefaultCheckbox(vid, track) {
-  const chkDef = document.createElement("input");
-  chkDef.type = "checkbox";
-  chkDef.checked = Boolean(track.is_default);
-  chkDef.disabled = !track.enabled;
-  chkDef.addEventListener("change", () =>
-    patchTrack(vid, track.track_key, { is_default: chkDef.checked })
+function buildFlagCheckbox(vid, track, field, mobileText) {
+  const wrap = document.createElement("label");
+  wrap.className = "flag-label";
+  const chk = document.createElement("input");
+  chk.type = "checkbox";
+  chk.checked = Boolean(track[field]);
+  chk.disabled = !track.enabled;
+  chk.addEventListener("change", () =>
+    patchTrack(vid, track.track_key, { [field]: chk.checked })
   );
-  return chkDef;
+  const txt = document.createElement("span");
+  txt.className = "flag-text";
+  txt.textContent = mobileText;
+  wrap.appendChild(chk);
+  wrap.appendChild(txt);
+  return wrap;
 }
 
-function buildMutedDashCell() {
+function buildDefaultCheckbox(vid, track) {
+  return buildFlagCheckbox(vid, track, "is_default", "默认");
+}
+
+function buildMutedDashCell(extraClass = "") {
   const td = document.createElement("td");
-  td.className = "cell-center";
+  td.className = `cell-center td-empty ${extraClass}`.trim();
   const dash = document.createElement("span");
   dash.className = "cell-muted";
   dash.textContent = "—";
@@ -964,6 +978,7 @@ function buildMutedDashCell() {
 
 function renderEmptyRow(tbody, colSpan, text) {
   const tr = document.createElement("tr");
+  tr.className = "empty-track-row";
   const td = document.createElement("td");
   td.colSpan = colSpan;
   td.style.color = "var(--muted)";
@@ -1079,11 +1094,12 @@ function renderInspector() {
   } else {
     for (const track of videoTracks) {
       const tr = document.createElement("tr");
+      tr.className = "track-row video-row";
       if (!track.enabled) tr.classList.add("disabled-row");
 
       // Col 1: 保留
       const tdKeep = document.createElement("td");
-      tdKeep.className = "cell-center";
+      tdKeep.className = "cell-center td-keep";
       const chkKeep = document.createElement("input");
       chkKeep.type = "checkbox";
       chkKeep.checked = Boolean(track.enabled);
@@ -1096,6 +1112,7 @@ function renderInspector() {
 
       // Col 2: 顺序 (—)
       const tdOrder = document.createElement("td");
+      tdOrder.className = "td-order td-empty";
       const orderDash = document.createElement("span");
       orderDash.className = "cell-muted";
       orderDash.textContent = "—";
@@ -1104,6 +1121,7 @@ function renderInspector() {
 
       // Col 3: 规格
       const tdSpec = document.createElement("td");
+      tdSpec.className = "td-spec";
       const specItems = [];
       if (plan.resolution) specItems.push(plan.resolution);
       const vCodec = track.codec_label || plan.video_codec;
@@ -1119,7 +1137,7 @@ function renderInspector() {
 
       // Col 4: 时长 (duration · size)
       const tdDur = document.createElement("td");
-      tdDur.className = "cell-duration";
+      tdDur.className = "cell-duration td-meta";
       const durSizeParts = [
         formatDuration(plan.duration_seconds),
         formatBytes(plan.size_bytes),
@@ -1131,20 +1149,22 @@ function renderInspector() {
 
       // Col 5: 轨道名
       const tdName = document.createElement("td");
+      tdName.className = "td-name";
       tdName.appendChild(buildTrackNameInput(vid, track));
       tr.appendChild(tdName);
 
       // Col 6: 默认
       const tdDef = document.createElement("td");
-      tdDef.className = "cell-center";
+      tdDef.className = "cell-center td-def";
       tdDef.appendChild(buildDefaultCheckbox(vid, track));
       tr.appendChild(tdDef);
 
       // Col 7: 强制 (—)
-      tr.appendChild(buildMutedDashCell());
+      tr.appendChild(buildMutedDashCell("td-forced"));
 
       // Col 8: 状态
       const tdStatus = document.createElement("td");
+      tdStatus.className = track.disabled_reason ? "td-status" : "td-status td-empty";
       if (track.disabled_reason) {
         const sp = document.createElement("span");
         sp.className = "badge warn";
@@ -1166,12 +1186,13 @@ function renderInspector() {
     for (let idx = 0; idx < audioTracks.length; idx += 1) {
       const track = audioTracks[idx];
       const tr = document.createElement("tr");
+      tr.className = "track-row audio-row";
       if (!track.enabled) tr.classList.add("disabled-row");
       else if (track.is_default) tr.classList.add("is-default-row");
 
       // Col 1: 保留
       const tdKeep = document.createElement("td");
-      tdKeep.className = "cell-center";
+      tdKeep.className = "cell-center td-keep";
       const chkKeep = document.createElement("input");
       chkKeep.type = "checkbox";
       chkKeep.checked = Boolean(track.enabled);
@@ -1184,6 +1205,7 @@ function renderInspector() {
 
       // Col 2: 顺序
       const tdOrder = document.createElement("td");
+      tdOrder.className = "td-order";
       tdOrder.appendChild(
         buildOrderControls(vid, allTracks, audioTracks, idx, tr, aTbody)
       );
@@ -1191,6 +1213,7 @@ function renderInspector() {
 
       // Col 3: 编码
       const tdCodec = document.createElement("td");
+      tdCodec.className = "td-spec";
       const cb = document.createElement("span");
       cb.className = "badge codec-badge";
       const codecText = track.codec_label || "音频";
@@ -1201,25 +1224,28 @@ function renderInspector() {
 
       // Col 4: 语言
       const tdLang = document.createElement("td");
+      tdLang.className = "td-lang";
       tdLang.appendChild(buildLangSelect(vid, track, mkvLanguages));
       tr.appendChild(tdLang);
 
       // Col 5: 轨道名
       const tdName = document.createElement("td");
+      tdName.className = "td-name";
       tdName.appendChild(buildTrackNameInput(vid, track));
       tr.appendChild(tdName);
 
       // Col 6: 默认
       const tdDef = document.createElement("td");
-      tdDef.className = "cell-center";
+      tdDef.className = "cell-center td-def";
       tdDef.appendChild(buildDefaultCheckbox(vid, track));
       tr.appendChild(tdDef);
 
       // Col 7: 强制 (—)
-      tr.appendChild(buildMutedDashCell());
+      tr.appendChild(buildMutedDashCell("td-forced"));
 
       // Col 8: 状态
       const tdStatus = document.createElement("td");
+      tdStatus.className = track.disabled_reason ? "td-status" : "td-status td-empty";
       if (track.disabled_reason) {
         const sp = document.createElement("span");
         sp.className = "badge warn";
@@ -1241,12 +1267,13 @@ function renderInspector() {
     for (let idx = 0; idx < subTracks.length; idx += 1) {
       const track = subTracks[idx];
       const tr = document.createElement("tr");
+      tr.className = "track-row sub-row";
       if (!track.enabled) tr.classList.add("disabled-row");
       else if (track.is_default) tr.classList.add("is-default-row");
 
       // Col 1: 保留
       const tdKeep = document.createElement("td");
-      tdKeep.className = "cell-center";
+      tdKeep.className = "cell-center td-keep";
       const chkKeep = document.createElement("input");
       chkKeep.type = "checkbox";
       chkKeep.checked = Boolean(track.enabled);
@@ -1259,6 +1286,7 @@ function renderInspector() {
 
       // Col 2: 顺序
       const tdOrder = document.createElement("td");
+      tdOrder.className = "td-order";
       tdOrder.appendChild(
         buildOrderControls(vid, allTracks, subTracks, idx, tr, sTbody)
       );
@@ -1266,6 +1294,7 @@ function renderInspector() {
 
       // Col 3: 来源
       const tdSrc = document.createElement("td");
+      tdSrc.className = "td-spec";
       const srcWrap = document.createElement("div");
       srcWrap.className = "src-cell";
 
@@ -1296,35 +1325,31 @@ function renderInspector() {
 
       // Col 4: 语言
       const tdLang = document.createElement("td");
+      tdLang.className = "td-lang";
       tdLang.appendChild(buildLangSelect(vid, track, mkvLanguages));
       tr.appendChild(tdLang);
 
       // Col 5: 轨道名
       const tdName = document.createElement("td");
+      tdName.className = "td-name";
       tdName.appendChild(buildTrackNameInput(vid, track));
       tr.appendChild(tdName);
 
       // Col 6: 默认
       const tdDef = document.createElement("td");
-      tdDef.className = "cell-center";
+      tdDef.className = "cell-center td-def";
       tdDef.appendChild(buildDefaultCheckbox(vid, track));
       tr.appendChild(tdDef);
 
       // Col 7: 强制
       const tdForced = document.createElement("td");
-      tdForced.className = "cell-center";
-      const chkForced = document.createElement("input");
-      chkForced.type = "checkbox";
-      chkForced.checked = Boolean(track.is_forced);
-      chkForced.disabled = !track.enabled;
-      chkForced.addEventListener("change", () =>
-        patchTrack(vid, track.track_key, { is_forced: chkForced.checked })
-      );
-      tdForced.appendChild(chkForced);
+      tdForced.className = "cell-center td-forced";
+      tdForced.appendChild(buildFlagCheckbox(vid, track, "is_forced", "强制"));
       tr.appendChild(tdForced);
 
       // Col 8: 状态
       const tdStatus = document.createElement("td");
+      tdStatus.className = track.disabled_reason ? "td-status" : "td-status td-empty";
       if (track.disabled_reason) {
         const sp = document.createElement("span");
         sp.className = "badge danger";
@@ -1662,7 +1687,10 @@ async function openPreviewModal(videoId) {
       tbody.appendChild(tr);
     }
     tbl.appendChild(tbody);
-    container.appendChild(tbl);
+    const tblWrap = document.createElement("div");
+    tblWrap.className = "preview-table-wrap";
+    tblWrap.appendChild(tbl);
+    container.appendChild(tblWrap);
 
     const cmd = document.createElement("pre");
     cmd.className = "cmd-box";
