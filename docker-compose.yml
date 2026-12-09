@@ -1,0 +1,18 @@
+services:
+  mkv-hub:
+    # Also available: ghcr.io/yellowdking/mkv-hub:latest
+    image: bbplin/mkv-hub:latest
+    container_name: mkv-hub
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./config:/config # 配置目录
+      - ./media:/media # 固定检索目录
+      - ./output:/output # 固定输出目录
+    environment:
+      - TZ=Asia/Shanghai
+      # - PUID=1000
+      # - PGID=1000
+      # - APP_PASSWORD=
+      # - MAKEMKV_KEY=
+    restart: unless-stopped

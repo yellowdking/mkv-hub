@@ -1,0 +1,544 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Syntax check
+        run: python -m compileall -q src tests
+
+      - name: Run unit tests
+        env:
+          PYTHONPATH: src
+        shell: bash
+        run: |
+          set +e
+          python -m unittest discover -s tests -v > test_output.log 2>&1
+          rc=$?
+          cat test_output.log
+          if [ "$rc" -ne 0 ]; then
+            python -c '
+          import pathlib
+          txt = pathlib.Path("test_output.log").read_text(encoding="utf-8", errors="replace")
+          tail = txt[-3500:].replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+          print(f"::error title=Unit test failure::{tail}")
+          '
+            rm -f test_output.log
+            exit "$rc"
+          fi
+          rm -f test_output.log
+
+      - name: Build and verify package
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+          python -m pip install --no-deps dist/*.whl
+          python -c "import mkv_hub, mkv_hub.contracts, mkv_hub.sub_engine, mkv_hub.mux_core, mkv_hub.ui_app; print(mkv_hub.__version__)"
+
+  docker-smoke:
+    needs: test-and-build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t mkv-hub:ci .
+
+      - name: Run Docker container smoke test
+        shell: bash
+        run: |
+          set +e
+          bash -eo pipefail <<'SMOKE' > smoke_output.log 2>&1
+          SMOKE_DIR="$(mktemp -d)"
+          mkdir -p "$SMOKE_DIR/config" "$SMOKE_DIR/media" "$SMOKE_DIR/output"
+          chmod 777 "$SMOKE_DIR/config" "$SMOKE_DIR/media" "$SMOKE_DIR/output"
+
+          cleanup() {
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+              echo "=== CONTAINER LOGS ==="
+              docker logs mkv-hub-ci || true
+            fi
+            docker rm -f mkv-hub-ci >/dev/null 2>&1 || true
+            sudo rm -rf "$SMOKE_DIR" >/dev/null 2>&1 || rm -rf "$SMOKE_DIR" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker run -d --name mkv-hub-ci \
+            -p 127.0.0.1:18080:8080 \
+            -e PUID="$(id -u)" \
+            -e PGID="$(id -g)" \
+            -v "$SMOKE_DIR/config:/config" \
+            -v "$SMOKE_DIR/media:/media" \
+            -v "$SMOKE_DIR/output:/output" \
+            mkv-hub:ci
+
+          python3 - <<'PY'
+          import http.cookiejar
+          import json
+          import subprocess
+          import textwrap
+          import time
+          import urllib.error
+          import urllib.request
+
+          BASE = "http://127.0.0.1:18080"
+          jar = http.cookiejar.CookieJar()
+          cookie_opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+          plain_opener = urllib.request.build_opener()
+
+          def req_json(
+              method: str,
+              path: str,
+              payload: dict | None = None,
+              *,
+              opener: urllib.request.OpenerDirector = cookie_opener,
+              allow_error: bool = False,
+          ) -> tuple[int, dict]:
+              data = json.dumps(payload).encode("utf-8") if payload is not None else None
+              headers = {"Content-Type": "application/json"} if data is not None else {}
+              req = urllib.request.Request(f"{BASE}{path}", data=data, headers=headers, method=method)
+              try:
+                  with opener.open(req, timeout=5) as resp:
+                      return resp.status, json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as exc:
+                  body = exc.read().decode("utf-8", errors="replace")
+                  if allow_error:
+                      try:
+                          return exc.code, json.loads(body)
+                      except Exception:
+                          return exc.code, {"raw": body}
+                  raise RuntimeError(f"{method} {path} -> HTTP {exc.code}: {body}") from exc
+
+          for _ in range(30):
+              try:
+                  code, health = req_json("GET", "/api/health", opener=plain_opener)
+                  if code == 200 and health.get("ok") is True:
+                      break
+              except Exception:
+                  time.sleep(1)
+          else:
+              raise RuntimeError("Container /api/health check timed out")
+
+          code, auth_status = req_json("GET", "/api/auth/status", opener=plain_opener)
+          assert code == 200, code
+          assert auth_status.get("setup_pending") is True, auth_status
+          assert auth_status.get("auth_required") is False, auth_status
+
+          code, setup_res = req_json(
+              "POST",
+              "/api/auth/setup",
+              {"password": "secret", "skip": False},
+              opener=cookie_opener,
+          )
+          assert code == 200, setup_res
+
+          code_unauth, _ = req_json(
+              "GET",
+              "/api/state",
+              opener=plain_opener,
+              allow_error=True,
+          )
+          assert code_unauth == 401, f"Expected 401 without cookie, got {code_unauth}"
+
+          code, login_res = req_json(
+              "POST",
+              "/api/auth/login",
+              {"password": "secret"},
+              opener=cookie_opener,
+          )
+          assert code == 200, login_res
+
+          code, _ = req_json(
+              "POST",
+              "/api/settings",
+              {"clear_password": True},
+              opener=cookie_opener,
+          )
+          assert code == 200, code
+
+          code, fs_res = req_json("GET", "/api/fs/list?include_files=1")
+          assert code == 200, code
+          assert fs_res["current_path"] == "/media", fs_res
+
+          code, state = req_json("GET", "/api/state")
+          assert code == 200, code
+          tools = state["tools"]
+          assert tools["mkvmerge_available"] is True, tools
+          assert tools["status_text"] == "就绪", tools
+          assert state.get("fixed_dirs") is True, state
+          assert state["settings"]["input_dir"] == "/media", state["settings"]
+          assert state["settings"]["output_dir"] == "/output", state["settings"]
+          assert "双语优先" in state.get("priority_keys", []), state
+          assert "原样保留" in state.get("priority_keys", []), state
+          for legacy_label in ("简英", "简日", "繁英", "繁日", "简英优先", "简日优先", "繁日优先", "繁英优先"):
+              assert legacy_label not in state.get("priority_keys", []), state["priority_keys"]
+              assert legacy_label not in state.get("language_labels", []), state["language_labels"]
+          assert state["settings"].get("default_priority_key") == "双语优先", state["settings"]
+          assert state["settings"].get("keep_original_subs") is True, state["settings"]
+          assert state["settings"].get("attach_fonts") is False, state["settings"]
+          assert state["settings"].get("drop_compat_audio") is False, state["settings"]
+
+          code, bad_unlock_res = req_json(
+              "POST",
+              "/api/makemkv/key",
+              {"action": "unlock", "passcode": "invalid-pass"},
+              allow_error=True,
+          )
+          assert code == 400, (code, bad_unlock_res)
+
+          code, bad_key_res = req_json(
+              "POST",
+              "/api/makemkv/key",
+              {"action": "set", "key": "invalid-key"},
+              allow_error=True,
+          )
+          assert code == 400, (code, bad_key_res)
+
+          code, ok_key_res = req_json(
+              "POST",
+              "/api/makemkv/key",
+              {"action": "set", "key": "T-SmokeKey1234567890123456"},
+          )
+          assert code == 200, (code, ok_key_res)
+          assert ok_key_res.get("key_kind") == "beta", ok_key_res
+
+          code, state_after_key = req_json("GET", "/api/state")
+          assert code == 200, code
+          assert "makemkv_key" not in state_after_key["settings"], state_after_key["settings"]
+          assert "makemkv_key_source" not in state_after_key["settings"], state_after_key["settings"]
+          assert "makemkv_key_masked" not in state_after_key, state_after_key
+          assert state_after_key.get("makemkv_key_configured") is True, state_after_key
+          assert state_after_key.get("makemkv_key_kind") == "beta", state_after_key
+
+          code, custom_key_res = req_json(
+              "POST",
+              "/api/makemkv/key",
+              {"key": "M-SmokeCustomKey1234567890"},
+          )
+          assert code == 200, (code, custom_key_res)
+          assert custom_key_res.get("key_kind") == "registered", custom_key_res
+
+          code, state_after_custom = req_json("GET", "/api/state")
+          assert code == 200, code
+          assert "makemkv_key" not in state_after_custom["settings"], state_after_custom["settings"]
+          assert "makemkv_key_source" not in state_after_custom["settings"], state_after_custom["settings"]
+          assert "makemkv_key_masked" not in state_after_custom, state_after_custom
+          assert state_after_custom.get("makemkv_key_configured") is True, state_after_custom
+          assert state_after_custom.get("makemkv_key_kind") == "registered", state_after_custom
+
+          seeded_out = subprocess.check_output(
+              [
+                  "docker",
+                  "exec",
+                  "mkv-hub-ci",
+                  "python",
+                  "-c",
+                  (
+                      "import pathlib; "
+                      "xml = pathlib.Path('/config/nocore.mmcp.xml').read_text(encoding='utf-8'); "
+                      "conf = pathlib.Path('/config/settings.conf').read_text(encoding='utf-8'); "
+                      "assert '+sel:all,-sel:core' in xml, xml; "
+                      "assert 'app_DataDir' in conf and 'app_DefaultSelectionString' in conf and '/output' in conf, conf; "
+                      "assert 'app_Key = \"M-SmokeCustomKey1234567890\"' in conf, conf; "
+                      "print('seeded_ok')"
+                  ),
+              ],
+              text=True,
+          )
+          assert "seeded_ok" in seeded_out, seeded_out
+
+          gen_script = textwrap.dedent("""
+              import pathlib, struct, subprocess, tempfile
+
+              show_dir = pathlib.Path("/media/Show")
+              show_dir.mkdir(parents=True, exist_ok=True)
+              with tempfile.TemporaryDirectory() as d:
+                  ivf = pathlib.Path(d) / "seed.ivf"
+                  vp8 = bytes([0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A, 16, 0, 16, 0]) + b"\\x00" * 16
+                  hdr = b"DKIF" + struct.pack("<HH4sHHIIII", 0, 32, b"VP80", 16, 16, 24, 1, 1, 0)
+                  frm = struct.pack("<IQ", len(vp8), 0)
+                  ivf.write_bytes(hdr + frm + vp8)
+                  r = subprocess.run(
+                      ["mkvmerge", "-o", str(show_dir / "Demo.01.mkv"), str(ivf)],
+                      capture_output=True,
+                      text=True,
+                  )
+                  assert r.returncode == 0, r.stdout + r.stderr
+
+              ass = (
+                  "[Script Info]\\n"
+                  "ScriptType: v4.00+\\n\\n"
+                  "[V4+ Styles]\\n"
+                  "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+                  "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+                  "Alignment, MarginL, MarginR, MarginV, Encoding\\n"
+                  "Style: Default,Arial,24,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\\n\\n"
+                  "[Events]\\n"
+                  "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\\n"
+                  "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,测试简体中文字幕\\\\NTest English Subtitle\\n"
+              )
+              (show_dir / "Demo.01.chs.eng.ass").write_bytes(ass.encode("gb18030"))
+
+              def crc32_mpeg(data: bytes) -> int:
+                  crc = 0xFFFFFFFF
+                  for b in data:
+                      crc ^= b << 24
+                      for _ in range(8):
+                          crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF if (crc & 0x80000000) else ((crc << 1) & 0xFFFFFFFF)
+                  return crc
+
+              def ts_pkt(pid: int, payload: bytes, pusi: bool = True, cc: int = 0) -> bytes:
+                  hdr = bytes([0x47, (0x40 if pusi else 0x00) | ((pid >> 8) & 0x1F), pid & 0xFF, 0x10 | (cc & 0x0F)])
+                  return struct.pack(">I", 0) + hdr + payload + (bytes([0xFF]) * max(0, 184 - len(payload)))
+
+              def pes_pkt(pid: int, stream_id: int, pts: int, data: bytes, cc: int) -> bytes:
+                  pts_bytes = bytes([
+                      0x21 | (((pts >> 30) & 0x07) << 1),
+                      (pts >> 22) & 0xFF,
+                      0x01 | (((pts >> 15) & 0x7F) << 1),
+                      (pts >> 7) & 0xFF,
+                      0x01 | ((pts & 0x7F) << 1),
+                  ])
+                  plen = 0 if (0xE0 <= stream_id <= 0xEF) else (len(data) + 8)
+                  full = bytes([0x00, 0x00, 0x01, stream_id]) + struct.pack(">H", plen) + bytes([0x80, 0x80, 0x05]) + pts_bytes + data
+                  out, pos, first = bytearray(), 0, True
+                  while pos < len(full):
+                      chunk = full[pos:pos + 184]
+                      pos += len(chunk)
+                      stuff = 184 - len(chunk)
+                      af = b"" if stuff == 0 else (bytes([0]) if stuff == 1 else bytes([stuff - 1, 0]) + (bytes([0xFF]) * (stuff - 2)))
+                      hdr = bytes([0x47, (0x40 if first else 0x00) | ((pid >> 8) & 0x1F), pid & 0xFF, (0x10 if stuff == 0 else 0x30) | (cc & 0x0F)])
+                      out += struct.pack(">I", 0) + hdr + af + chunk
+                      first, cc = False, (cc + 1) & 0x0F
+                  return bytes(out)
+
+              def build_bdav_m2ts() -> bytes:
+                  lpcm_frame = struct.pack(">HBB", 960, 0x31, 0x40) + bytes(960)
+                  pat_body = bytes([0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xE1, 0x00])
+                  pat_full = bytes([0]) + pat_body + struct.pack(">I", crc32_mpeg(pat_body))
+                  reg_hdmv = bytes([0x05, 0x04]) + b"HDMV"
+                  lang_desc = bytes([0x0A, 0x04]) + b"spa" + bytes([0])
+                  pmt_rest = (
+                      bytes([0x00, 0x01, 0xC1, 0x00, 0x00, 0xF0, 0x11, 0xF0, len(reg_hdmv)])
+                      + reg_hdmv
+                      + bytes([0x02, 0xF0, 0x11, 0xF0, 0x00])
+                      + bytes([0x80, 0xF1, 0x00, 0xF0, len(lang_desc)])
+                      + lang_desc
+                  )
+                  pmt_body = bytes([0x02, 0xB0, len(pmt_rest) + 4]) + pmt_rest
+                  pmt_full = bytes([0]) + pmt_body + struct.pack(">I", crc32_mpeg(pmt_body))
+                  mp2v = (
+                      bytes([0, 0, 1, 0xB3, 0x78, 0x04, 0x38, 0x31, 0xFF, 0xFF, 0xE0, 0x18])
+                      + bytes([0, 0, 1, 0xB5, 0x14, 0x8A, 0x00, 0x01, 0x00, 0x00])
+                      + bytes([0, 0, 1, 0xB8, 0x00, 0x08, 0x00, 0x00])
+                      + bytes([0, 0, 1, 0x00, 0x00, 0x0F, 0xFF, 0xF8])
+                      + bytes([0, 0, 1, 0x01, 0x0A])
+                      + bytes(32)
+                      + bytes([0, 0, 1, 0xB7])
+                  )
+                  buf = bytearray()
+                  for idx in range(15):
+                      buf += ts_pkt(0x0000, pat_full, True, idx)
+                      buf += ts_pkt(0x0100, pmt_full, True, idx)
+                      buf += pes_pkt(0x1011, 0xE0, 90000 + idx * 3750, mp2v, (idx * 2) & 0x0F)
+                      buf += pes_pkt(0x1100, 0xBD, 90000 + idx * 450, lpcm_frame, (idx * 6) & 0x0F)
+                  return bytes(buf)
+
+              def make_mpls(clip_name: str, duration_sec: int, chapters: int) -> bytes:
+                  in_t = 45000
+                  out_t = in_t + duration_sec * 45000
+                  stn_hdr = bytes([0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+                  stn_body = (
+                      stn_hdr
+                      + bytes([9, 1, 0x10, 0x11, 0, 0, 0, 0, 0, 0, 5, 0x02, 0x61, 0, 0, 0])
+                      + bytes([9, 1, 0x11, 0x00, 0, 0, 0, 0, 0, 0, 5, 0x80, 0x31])
+                      + b"spa"
+                  )
+                  stn_table = struct.pack(">H", len(stn_body)) + stn_body
+                  item_body = (
+                      clip_name.encode("ascii")[:5].ljust(5, b"0")
+                      + b"M2TS"
+                      + bytes([0x00, 0x01, 0x00])
+                      + struct.pack(">II", in_t, out_t)
+                      + bytes(12)
+                      + stn_table
+                  )
+                  play_item = struct.pack(">H", len(item_body)) + item_body
+                  pl_section = struct.pack(">IHHH", 6 + len(play_item), 0, 1, 0) + play_item
+                  marks = (bytes([0x00, 0x01, 0x00, 0x00]) + struct.pack(">IHI", in_t, 0xFFFF, 0)) * chapters
+                  pm_section = struct.pack(">IH", 2 + len(marks), chapters) + marks
+                  app_info = struct.pack(">I", 14) + bytes([0x00, 0x01]) + bytes(12)
+                  pl_start = 40 + len(app_info)
+                  pm_start = pl_start + len(pl_section)
+                  hdr = b"MPLS0200" + struct.pack(">III", pl_start, pm_start, 0) + bytes(20) + app_info
+                  return hdr + pl_section + pm_section
+
+              disc_dir = pathlib.Path("/media/Test.Movie.2026.1080p.Blu-ray.AVC-Group")
+              bdmv_dir = disc_dir / "BDMV"
+              playlist_dir = bdmv_dir / "PLAYLIST"
+              stream_dir = bdmv_dir / "STREAM"
+              backup_pl_dir = bdmv_dir / "BACKUP" / "PLAYLIST"
+              playlist_dir.mkdir(parents=True, exist_ok=True)
+              stream_dir.mkdir(parents=True, exist_ok=True)
+              backup_pl_dir.mkdir(parents=True, exist_ok=True)
+              (bdmv_dir / "index.bdmv").write_bytes(b"INDX0200" + bytes(32))
+
+              (stream_dir / "00000.m2ts").write_bytes(build_bdav_m2ts())
+              (stream_dir / "00099.m2ts").write_bytes(bytes([0, 0, 0, 0, 0x47]) + bytes(1019))
+
+              main_mpls = make_mpls("00000", 5400, 12)
+              menu_mpls = make_mpls("00099", 5, 0)
+              (playlist_dir / "00001.mpls").write_bytes(main_mpls)
+              (playlist_dir / "00000.mpls").write_bytes(menu_mpls)
+              (backup_pl_dir / "00001.mpls").write_bytes(main_mpls)
+          """)
+          subprocess.run(
+              ["docker", "exec", "-i", "mkv-hub-ci", "python", "-"],
+              input=gen_script,
+              text=True,
+              check=True,
+          )
+
+          code, scan_res = req_json("POST", "/api/media/scan", {})
+          assert code == 200, (code, scan_res)
+          media_sources = (
+              scan_res.get("media_sources")
+              if "media_sources" in scan_res
+              else scan_res.get("state", {}).get("media_sources")
+              if isinstance(scan_res.get("state"), dict) and "media_sources" in scan_res["state"]
+              else scan_res.get("sources")
+          )
+          if media_sources is None:
+              _, st_scan = req_json("GET", "/api/state")
+              media_sources = st_scan.get("media_sources", [])
+          assert any(
+              s.get("name") == "Show" or s.get("path") == "/media/Show"
+              for s in media_sources
+          ), media_sources
+          assert any(
+              s.get("name") == "Test.Movie.2026.1080p.Blu-ray.AVC-Group"
+              for s in media_sources
+          ), media_sources
+
+          code, imported = req_json(
+              "POST",
+              "/api/import",
+              {"paths": ["/media/Show"], "replace": True},
+          )
+          assert code == 200, code
+          assert len(imported["groups"]) == 1, imported
+          assert imported["groups"][0]["matched_count"] == 1, imported["groups"]
+          show_plan = next(iter(imported["plans_by_video"].values()))
+          assert show_plan["output_dir"] == "/output", show_plan
+          assert show_plan["output_path"] == "/output/Demo.01.mkv", show_plan
+
+          code, started = req_json("POST", "/api/queue/start", {})
+          assert code == 200, started
+
+          deadline = time.monotonic() + 30.0
+          jobs = []
+          while time.monotonic() < deadline:
+              code, q = req_json("GET", "/api/queue")
+              assert code == 200, q
+              jobs = q["queue"]
+              if jobs and all(j["status"] in {"done", "failed", "cancelled"} for j in jobs):
+                  break
+              time.sleep(0.25)
+
+          assert len(jobs) == 1, jobs
+          assert jobs[0]["status"] == "done", jobs[0]
+          out_path = jobs[0]["output_path"]
+          assert out_path == "/output/Demo.01.mkv", out_path
+          assert jobs[0]["title"] and not jobs[0]["title"].lower().endswith(".mpls"), jobs[0]
+
+          probe_out = subprocess.check_output(
+              ["docker", "exec", "mkv-hub-ci", "mkvmerge", "-J", out_path],
+              text=True,
+          )
+          probe = json.loads(probe_out)
+          track_types = [t["type"] for t in probe["tracks"]]
+          assert "video" in track_types and "subtitles" in track_types, probe
+
+          utf8_check = subprocess.check_output(
+              [
+                  "docker",
+                  "exec",
+                  "mkv-hub-ci",
+                  "python",
+                  "-c",
+                  (
+                      "import pathlib; "
+                      "raw = pathlib.Path('/output/Demo.01.mkv').read_bytes(); "
+                      "assert '测试简体中文字幕'.encode('utf-8') in raw; "
+                      "print('utf8_ok')"
+                  ),
+              ],
+              text=True,
+          )
+          assert "utf8_ok" in utf8_check, utf8_check
+
+          code, bdmv_imported = req_json(
+              "POST",
+              "/api/import",
+              {"paths": ["/media/Test.Movie.2026.1080p.Blu-ray.AVC-Group"], "replace": True},
+          )
+          assert code == 200, code
+          assert len(bdmv_imported["videos"]) == 1, bdmv_imported["videos"]
+          assert len(bdmv_imported["groups"]) == 1, bdmv_imported["groups"]
+          assert len(bdmv_imported["groups"][0]["videos"]) == 1, bdmv_imported["groups"]
+          bdmv_vid = bdmv_imported["groups"][0]["videos"][0]
+          bdmv_plan = bdmv_imported["plans_by_video"][bdmv_vid["id"]]
+          source_type = bdmv_vid.get("source_type") or bdmv_plan.get("source_type")
+          assert source_type == "bdmv", (bdmv_vid, bdmv_plan)
+          playlist_name = bdmv_vid.get("playlist_name") or bdmv_plan.get("playlist_name")
+          assert playlist_name == "00001.mpls", (bdmv_vid, bdmv_plan)
+          playlists = bdmv_vid.get("playlists") or bdmv_plan.get("playlists") or []
+          assert len(playlists) == 1 and playlists[0]["playlist_name"] == "00001.mpls", playlists
+          assert bdmv_plan["output_dir"] == "/output", bdmv_plan
+          assert bdmv_plan["output_filename"] == "Test.Movie.2026.1080p.Blu-ray.AVC-Group.mkv", bdmv_plan
+          bdmv_videos = [t for t in bdmv_plan["tracks"] if t["track_type"] == "video"]
+          bdmv_audios = [t for t in bdmv_plan["tracks"] if t["track_type"] == "audio"]
+          assert len(bdmv_videos) == 1 and bdmv_videos[0]["is_default"] is True, bdmv_videos
+          assert len(bdmv_audios) >= 1 and bdmv_audios[0]["is_default"] is True, bdmv_audios
+          assert bdmv_audios[0]["language_label"] == "西班牙语", bdmv_audios
+          assert bdmv_audios[0]["language_tag"] == "spa", bdmv_audios
+          assert bdmv_audios[0]["language_display"] == "西班牙语 (spa)", bdmv_audios
+          assert all(t["track_name"] == "" for t in bdmv_plan["tracks"]), bdmv_plan["tracks"]
+          print("Docker smoke passed:", out_path, bdmv_plan["output_filename"], track_types)
+          PY
+          SMOKE
+          rc=$?
+          cat smoke_output.log
+          if [ "$rc" -ne 0 ]; then
+            python3 -c '
+          import pathlib
+          txt = pathlib.Path("smoke_output.log").read_text(encoding="utf-8", errors="replace")
+          tail = txt[-3500:].replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+          print(f"::error title=Docker smoke failure::{tail}")
+          '
+            rm -f smoke_output.log
+            exit "$rc"
+          fi
+          rm -f smoke_output.log
