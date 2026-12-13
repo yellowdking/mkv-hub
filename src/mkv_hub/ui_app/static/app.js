@@ -68,6 +68,10 @@ function $(id) {
   return document.getElementById(id);
 }
 
+function stripMkvExt(name) {
+  return String(name || "").replace(/(?:\.mkv)+$/i, "");
+}
+
 function readPref(key, fallback = null) {
   try {
     const val = window.localStorage.getItem(PREF_PREFIX + key);
@@ -1075,7 +1079,9 @@ function renderInspector() {
 
   const ov = state.data?.overrides_by_video?.[vid] || {};
   const settings = state.data?.settings || {};
-  $("input-ep-output-name").value = ov.output_name ?? plan.output_filename;
+  $("input-ep-output-name").value = stripMkvExt(
+    ov.output_name ?? plan.output_filename
+  );
 
   $("chk-keep-audio").checked =
     ov.keep_original_audio ?? settings.keep_original_audio ?? true;
@@ -1978,10 +1984,11 @@ function bindEvents() {
 
   $("input-ep-output-name").addEventListener("change", async (e) => {
     if (!state.selectedVideoId) return;
+    const cleaned = stripMkvExt(e.target.value.trim()).trim();
     try {
       const res = await api("/api/episode/override", "POST", {
         video_id: state.selectedVideoId,
-        output_name: e.target.value,
+        output_name: cleaned,
       });
       applyState(res.data);
     } catch (err) {

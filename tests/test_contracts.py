@@ -32,7 +32,7 @@ from mkv_hub.contracts import (
 
 class ContractsSmokeTest(unittest.TestCase):
     def test_version_and_language_mappings_complete(self) -> None:
-        self.assertEqual(__version__, "1.1.1")
+        self.assertEqual(__version__, "1.1.2")
         self.assertEqual(
             LANGUAGE_LABELS,
             (

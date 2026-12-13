@@ -396,6 +396,58 @@ class UiAppApiAndStateTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(state["groups"], [])
 
+    def test_output_name_override_strips_trailing_mkv_suffix(self) -> None:
+        status, state = self.client.request(
+            "POST", "/api/import", {"paths": [str(self.media_dir)]}
+        )
+        self.assertEqual(status, 200)
+        vid = state["groups"][0]["videos"][0]["id"]
+        default_filename = state["plans_by_video"][vid]["output_filename"]
+
+        # Pasting a full name ending with .mkv strips the suffix from override while output_filename keeps .mkv.
+        status, state = self.client.request(
+            "POST",
+            "/api/episode/override",
+            {
+                "video_id": vid,
+                "output_name": "Secretary 2002 1080p FRA Blu-ray AVC DTS-HD MA 7.1-IWUBEN@OurBits.mkv",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            state["overrides_by_video"][vid]["output_name"],
+            "Secretary 2002 1080p FRA Blu-ray AVC DTS-HD MA 7.1-IWUBEN@OurBits",
+        )
+        self.assertEqual(
+            state["plans_by_video"][vid]["output_filename"],
+            "Secretary 2002 1080p FRA Blu-ray AVC DTS-HD MA 7.1-IWUBEN@OurBits.mkv",
+        )
+
+        # Case-insensitive and repeated .mkv suffixes are normalized cleanly without touching internal dots.
+        for raw, expected_stem in (
+            ("Test.Name.7.1.MKV", "Test.Name.7.1"),
+            ("Test.Name.mkv.mkv", "Test.Name"),
+        ):
+            status, state = self.client.request(
+                "POST",
+                "/api/episode/override",
+                {"video_id": vid, "output_name": raw},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(state["overrides_by_video"][vid]["output_name"], expected_stem)
+            self.assertEqual(state["plans_by_video"][vid]["output_filename"], f"{expected_stem}.mkv")
+
+        # Empty or ".mkv"-only input resets override to default stem.
+        for blank_val in (".mkv", ""):
+            status, state = self.client.request(
+                "POST",
+                "/api/episode/override",
+                {"video_id": vid, "output_name": blank_val},
+            )
+            self.assertEqual(status, 200)
+            self.assertIsNone(state["overrides_by_video"][vid]["output_name"])
+            self.assertEqual(state["plans_by_video"][vid]["output_filename"], default_filename)
+
     def test_settings_dialogs_and_overwrite_confirmation(self) -> None:
         # Settings clamping, priority/track flags, and persistence.
         status, state = self.client.request(

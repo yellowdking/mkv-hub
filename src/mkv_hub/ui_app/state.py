@@ -113,6 +113,13 @@ def _valid_duplicate_policy(value: Any) -> DuplicatePolicy:
     return "rename"
 
 
+def _normalize_output_name(value: Any) -> str | None:
+    if value is None:
+        return None
+    cleaned = re.sub(r"(?:\.mkv)+$", "", str(value).strip(), flags=re.IGNORECASE).strip()
+    return cleaned or None
+
+
 _LEGACY_PRIORITY_KEYS: dict[str, str] = {
     "简英优先": "双语优先",
     "简日优先": "双语优先",
@@ -959,12 +966,7 @@ class AppService:
                     )
 
             if "output_name" in payload:
-                val = payload["output_name"]
-                override.output_name = (
-                    str(val).strip()
-                    if val is not None and str(val).strip()
-                    else None
-                )
+                override.output_name = _normalize_output_name(payload["output_name"])
             if "keep_original_audio" in payload:
                 val = payload["keep_original_audio"]
                 override.keep_original_audio = None if val is None else bool(val)
@@ -1103,8 +1105,9 @@ class AppService:
             if parsed.disc_title and override.output_name is None:
                 clean_title = re.sub(r'[\\/:*?"<>|\r\n]+', " ", parsed.disc_title)
                 clean_title = re.sub(r"\s{2,}", " ", clean_title).strip(" .")
-                if clean_title:
-                    override.output_name = clean_title
+                normalized = _normalize_output_name(clean_title)
+                if normalized:
+                    override.output_name = normalized
 
             self._rebuild_single_plan(video_id)
             return self.get_state()

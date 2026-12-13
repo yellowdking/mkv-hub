@@ -148,6 +148,7 @@ class MinimalistCopyComplianceTest(unittest.TestCase):
     def test_required_minimalist_labels_present(self) -> None:
         html_text = (UI_STATIC_DIR / "index.html").read_text(encoding="utf-8")
         css_text = (UI_STATIC_DIR / "styles.css").read_text(encoding="utf-8")
+        js_text = (UI_STATIC_DIR / "app.js").read_text(encoding="utf-8")
         for label in REQUIRED_CORE_LABELS:
             self.assertIn(label, html_text, f"Missing required label: {label}")
         self.assertNotIn("chk-drop-compat", html_text)
@@ -174,6 +175,11 @@ class MinimalistCopyComplianceTest(unittest.TestCase):
         self.assertIn("viewport-fit=cover", html_text)
         self.assertIn("@media (max-width: 768px)", css_text)
         self.assertIn("100dvh", css_text)
+        self.assertIn("function stripMkvExt", js_text)
+        self.assertRegex(
+            js_text,
+            r'\$\("input-ep-output-name"\)\.value\s*=\s*stripMkvExt\(\s*ov\.output_name\s*\?\?\s*plan\.output_filename\s*\)',
+        )
 
 
 if __name__ == "__main__":
