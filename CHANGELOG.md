@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.1.1] - 2026-12-13
+
+- 修复 Windows PowerShell 5.1 环境下挂载蓝光 `ISO` 时的语法兼容与静默执行问题
+
 ## [1.1.0] - 2026-12-13
 
 - 新增蓝光 `ISO` 原盘完整支持：支持未加密蓝光 `ISO` 扫描识别、播放列表排序与切换、`mkvmerge -J` 轨道探测、外挂字幕匹配、`BDInfo` 导入及批量混流输出（Docker/Linux 内置 `libudfread0`，Windows/macOS 支持原生只读挂载，并附带纯 Python ISO9660/Joliet/Rock Ridge 回退）

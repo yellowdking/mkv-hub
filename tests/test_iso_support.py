@@ -6,6 +6,8 @@ import ctypes
 import json
 import os
 import struct
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -571,6 +573,56 @@ class IsoSupportTest(unittest.TestCase):
                     )
 
             # Verify mount_iso_windows does NOT dismount pre-existing user mount
+            # and never uses PowerShell 7-only '??' syntax in powershell.exe scripts.
+            captured_scripts: list[str] = []
+
+            def _mock_ps(script: str, _iso: str) -> SimpleNamespace:
+                captured_scripts.append(script)
+                if len(captured_scripts) == 1:
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if len(captured_scripts) == 2:
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                return SimpleNamespace(returncode=0, stdout="Z:LABEL\n", stderr="")
+
+            with mock.patch(
+                "mkv_hub.iso_reader._run_ps_mount_cmd", side_effect=_mock_ps
+            ) as ps_mock, mock.patch("pathlib.Path.is_dir", return_value=True):
+                fs = mount_iso_windows(r"C:\test\disc.iso")
+                fs.close()
+                self.assertEqual(ps_mock.call_count, 4)
+
+            for sc in captured_scripts:
+                self.assertNotIn("??", sc)
+
+            if sys.platform.startswith("win"):
+                for sc in captured_scripts:
+                    parse_res = subprocess.run(
+                        [
+                            "powershell.exe",
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-Command",
+                            (
+                                "$errs = $null; "
+                                "[void][System.Management.Automation.Language.Parser]::ParseInput("
+                                "$env:MKV_HUB_PS_SCRIPT, [ref]$null, [ref]$errs); "
+                                "if ($errs.Count -gt 0) { $errs | ForEach-Object { $_.Message }; exit 1 }"
+                            ),
+                        ],
+                        env={**os.environ, "MKV_HUB_PS_SCRIPT": sc},
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        check=False,
+                    )
+                    self.assertEqual(
+                        parse_res.returncode,
+                        0,
+                        f"PowerShell 5.1 parse error: {parse_res.stdout} {parse_res.stderr}",
+                    )
+
             existing_proc = SimpleNamespace(returncode=0, stdout="EXISTING:Z:LABEL\n", stderr="")
             with mock.patch(
                 "mkv_hub.iso_reader._run_ps_mount_cmd", return_value=existing_proc

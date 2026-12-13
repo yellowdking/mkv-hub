@@ -782,6 +782,7 @@ def _run_ps_mount_cmd(script: str, iso_path: str) -> subprocess.CompletedProcess
         errors="replace",
         env=env,
         timeout=20,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         check=False,
     )
 
@@ -794,7 +795,7 @@ def mount_iso_windows(iso_path: str | Path) -> MountedDirFS:
         "if ($img -and $img.Attached) { "
         "$vol = $img | Get-Volume -ErrorAction SilentlyContinue | Select-Object -First 1; "
         "if ($vol -and $vol.DriveLetter) { "
-        "Write-Output ('EXISTING:' + $vol.DriveLetter + ':' + ($vol.FileSystemLabel ?? '')) "
+        "Write-Output ('EXISTING:' + $vol.DriveLetter + ':' + ([string]$vol.FileSystemLabel)) "
         "} }"
     )
     proc = _run_ps_mount_cmd(check_script, abs_iso)
@@ -811,7 +812,7 @@ def mount_iso_windows(iso_path: str | Path) -> MountedDirFS:
         "if ($img) { "
         "$vol = $img | Get-Volume -ErrorAction SilentlyContinue | Select-Object -First 1; "
         "if ($vol -and $vol.DriveLetter) { "
-        "Write-Output ($vol.DriveLetter + ':' + ($vol.FileSystemLabel ?? '')) "
+        "Write-Output ($vol.DriveLetter + ':' + ([string]$vol.FileSystemLabel)) "
         "} }"
     )
     m_proc = _run_ps_mount_cmd(mount_script, abs_iso)
@@ -831,7 +832,7 @@ def mount_iso_windows(iso_path: str | Path) -> MountedDirFS:
             "if ($img) { "
             "$vol = $img | Get-Volume -ErrorAction SilentlyContinue | Select-Object -First 1; "
             "if ($vol -and $vol.DriveLetter) { "
-            "Write-Output ($vol.DriveLetter + ':' + ($vol.FileSystemLabel ?? '')) "
+            "Write-Output ($vol.DriveLetter + ':' + ([string]$vol.FileSystemLabel)) "
             "} }"
         )
         deadline = time.monotonic() + 2.0
