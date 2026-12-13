@@ -29,7 +29,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   docker:
@@ -80,10 +79,6 @@ jobs:
             echo "${DH_USER_LOWER}/mkv-hub:v${SEMVER}"
             echo "${DH_USER_LOWER}/mkv-hub:${SEMVER}"
             echo "${DH_USER_LOWER}/mkv-hub:${MAJOR_MINOR}"
-            echo "ghcr.io/yellowdking/mkv-hub:latest"
-            echo "ghcr.io/yellowdking/mkv-hub:v${SEMVER}"
-            echo "ghcr.io/yellowdking/mkv-hub:${SEMVER}"
-            echo "ghcr.io/yellowdking/mkv-hub:${MAJOR_MINOR}"
             echo "EOF"
             echo "build_args<<EOF"
             if [ -n "${INPUT_PYTHON_IMAGE}" ]; then
@@ -106,13 +101,6 @@ jobs:
         with:
           username: ${{ env.DH_USER }}
           password: ${{ env.DH_TOKEN }}
-
-      - name: Login to GHCR
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push multi-arch Docker images
         uses: docker/build-push-action@v7

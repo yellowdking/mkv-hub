@@ -126,7 +126,7 @@ class DockerAssetsTest(unittest.TestCase):
         text = _read_text("docker-compose.yml")
         self.assertNotIn("\t", text)
         self.assertIn("image: bbplin/mkv-hub:latest", text)
-        self.assertIn("ghcr.io/yellowdking/mkv-hub:latest", text)
+        self.assertNotIn("ghcr.io", text)
         self.assertIn("8080:8080", text)
         self.assertIn("./config:/config", text)
         self.assertIn("./media:/media", text)
@@ -225,7 +225,7 @@ class DockerAssetsTest(unittest.TestCase):
         self.assertIn('"**/*.md"', text)
         self.assertIn('"v*"', text)
         self.assertIn("contents: read", text)
-        self.assertIn("packages: write", text)
+        self.assertNotIn("packages: write", text)
         for action_name in (
             "actions/checkout",
             "docker/setup-qemu-action",
@@ -246,7 +246,7 @@ class DockerAssetsTest(unittest.TestCase):
             text,
         )
         self.assertIn("::error::", text)
-        self.assertIn("ghcr.io/yellowdking/mkv-hub", text)
+        self.assertNotIn("ghcr.io", text)
         self.assertIn("linux/amd64,linux/arm64", text)
         self.assertIn("cache-from: type=gha", text)
         self.assertIn("cache-to: type=gha,mode=max", text)

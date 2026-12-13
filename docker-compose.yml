@@ -1,6 +1,5 @@
 services:
   mkv-hub:
-    # Also available: ghcr.io/yellowdking/mkv-hub:latest
     image: bbplin/mkv-hub:latest
     container_name: mkv-hub
     ports:
