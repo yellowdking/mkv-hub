@@ -524,7 +524,9 @@ function renderPending() {
       const opt = document.createElement("option");
       opt.value = v.id;
       opt.textContent =
-        v.source_type === "bdmv" ? v.project_name || v.clean_title : v.filename;
+        v.source_type === "bdmv" || v.source_type === "iso"
+          ? v.project_name || v.clean_title
+          : v.filename;
       if (item.video_id === v.id) {
         opt.selected = true;
       }
@@ -596,7 +598,7 @@ function renderMediaSources() {
 
     const badge = document.createElement("span");
     badge.className =
-      src.kind === "bdmv" ? "badge accent-badge" : "badge";
+      src.kind === "bdmv" || src.kind === "iso" ? "badge accent-badge" : "badge";
     badge.textContent = SOURCE_KIND_LABELS[src.kind] || src.kind;
     top.appendChild(badge);
     card.appendChild(top);
@@ -700,7 +702,9 @@ function renderGroups() {
       const name = document.createElement("span");
       name.className = "ep-item-name";
       name.textContent =
-        v.source_type === "bdmv" ? v.project_name || v.clean_title : v.filename;
+        v.source_type === "bdmv" || v.source_type === "iso"
+          ? v.project_name || v.clean_title
+          : v.filename;
       item.appendChild(name);
 
       const plan = plansByVideo[v.id];
@@ -1002,13 +1006,17 @@ function renderInspector() {
 
   const allVideos = state.data?.videos || [];
   const isBdmv = plan.source_type === "bdmv";
-  const titleText = isBdmv
+  const isIso = plan.source_type === "iso";
+  const isDisc = isBdmv || isIso;
+  const titleText = isDisc
     ? plan.project_name || plan.display_title || plan.output_filename
     : plan.display_title || plan.video_filename;
   $("ep-source-name").textContent = titleText;
   $("ep-source-name").title = titleText;
 
-  $("ep-type-badge").textContent = isBdmv
+  $("ep-type-badge").textContent = isIso
+    ? "ISO"
+    : isBdmv
     ? "BDMV"
     : allVideos.length > 1
     ? "剧集"
@@ -1044,7 +1052,7 @@ function renderInspector() {
   const plSelect = $("select-bdmv-playlist");
   const playlists = plan.playlists || [];
   plSelect.innerHTML = "";
-  if (isBdmv && playlists.length > 0) {
+  if (isDisc && playlists.length > 0) {
     plWrap.classList.remove("hidden");
     for (const pl of playlists) {
       const opt = document.createElement("option");

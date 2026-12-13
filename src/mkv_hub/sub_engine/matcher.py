@@ -82,11 +82,17 @@ def _near_dir(dir_a: str, dir_b: str) -> bool:
     return False
 
 
+def _is_disc_video(vid: VideoAsset) -> bool:
+    return vid.source_type in ("bdmv", "iso") or vid.group_key.startswith(
+        ("bdmv::", "iso::")
+    )
+
+
 def _group_videos(videos: list[VideoAsset]) -> list[EpisodeMatchGroup]:
     """Cluster videos into EpisodeMatchGroups by title and explicit season."""
     by_base: dict[str, list[VideoAsset]] = {}
     for vid in videos:
-        if vid.source_type == "bdmv" or vid.group_key.startswith("bdmv::"):
+        if _is_disc_video(vid):
             base = vid.group_key
         else:
             base = vid.group_key.split("::s", 1)[0]
@@ -94,7 +100,9 @@ def _group_videos(videos: list[VideoAsset]) -> list[EpisodeMatchGroup]:
 
     buckets: dict[str, list[VideoAsset]] = {}
     for base, base_videos in by_base.items():
-        if base.startswith("bdmv::") or any(v.source_type == "bdmv" for v in base_videos):
+        if base.startswith(("bdmv::", "iso::")) or any(
+            _is_disc_video(v) for v in base_videos
+        ):
             buckets.setdefault(base, []).extend(base_videos)
             continue
         explicit_seasons = {
@@ -118,7 +126,7 @@ def _group_videos(videos: list[VideoAsset]) -> list[EpisodeMatchGroup]:
     for gkey in sorted(buckets.keys()):
         vids = sorted(buckets[gkey], key=_video_sort_key)
         sample = vids[0]
-        if sample.source_type == "bdmv" or gkey.startswith("bdmv::"):
+        if _is_disc_video(sample) or gkey.startswith(("bdmv::", "iso::")):
             gname = (
                 sample.project_name
                 or sample.clean_title
@@ -148,6 +156,7 @@ def _score_pair(
     vid: VideoAsset,
     dir_slot_counts: dict[tuple[str, MediaKind, str | None], int],
     dir_movie_counts: dict[str, int],
+    dir_video_counts: dict[str, int] | None = None,
 ) -> tuple[float, str]:
     if vid.source_type == "bdmv":
         same_dir = _same_dir(sub.dir_path, vid.dir_path)
@@ -164,6 +173,34 @@ def _score_pair(
         if title_sim >= 0.50:
             score = 0.75 + 0.25 * title_sim
             return round(min(1.0, max(0.0, score)), 4), "bdmv_title_match"
+        if title_sim >= 0.35:
+            return round(min(0.79, max(0.0, 0.75 * title_sim)), 4), "title_fuzzy"
+        return 0.0, "title_unrelated"
+
+    if vid.source_type == "iso":
+        same_dir = _same_dir(sub.dir_path, vid.dir_path)
+        near_dir = _near_dir(sub.dir_path, vid.dir_path)
+        title_sim = compute_title_similarity(sub.clean_title, vid.clean_title)
+        iso_stem = Path(vid.disc_root).stem.casefold() if vid.disc_root else ""
+        stem_match = bool(
+            iso_stem and sub.filename.casefold().startswith(iso_stem)
+        )
+        if same_dir or near_dir:
+            if stem_match or title_sim >= 0.50:
+                eff_sim = max(title_sim, 0.8 if stem_match else 0.0)
+                score = 0.90 + 0.08 * eff_sim
+                return round(min(1.0, max(0.0, score)), 4), "iso_disc_sub"
+            d_norm = os.path.normcase(vid.dir_path)
+            total_in_dir = (dir_video_counts or {}).get(d_norm, 0)
+            if dir_movie_counts.get(d_norm, 0) == 1 and total_in_dir == 1:
+                score = 0.88 + 0.08 * title_sim
+                return round(min(1.0, max(0.0, score)), 4), "iso_single_dir_sub"
+            if title_sim >= 0.35:
+                return round(min(0.79, max(0.0, 0.75 * title_sim + 0.04)), 4), "title_fuzzy"
+            return 0.0, "title_unrelated"
+        if title_sim >= 0.50:
+            score = 0.75 + 0.25 * title_sim
+            return round(min(1.0, max(0.0, score)), 4), "iso_title_match"
         if title_sim >= 0.35:
             return round(min(0.79, max(0.0, 0.75 * title_sim)), 4), "title_fuzzy"
         return 0.0, "title_unrelated"
@@ -280,10 +317,12 @@ def match_episodes(
     # Precompute per-directory slot counts for disambiguation
     dir_slot_counts: dict[tuple[str, MediaKind, str | None], int] = {}
     dir_movie_counts: dict[str, int] = {}
+    dir_video_counts: dict[str, int] = {}
     for vid in inventory.videos:
         d_norm = os.path.normcase(vid.dir_path)
         key = (d_norm, vid.episode_key.kind, vid.episode_key.episode)
         dir_slot_counts[key] = dir_slot_counts.get(key, 0) + 1
+        dir_video_counts[d_norm] = dir_video_counts.get(d_norm, 0) + 1
         if vid.episode_key.kind == "movie":
             dir_movie_counts[d_norm] = dir_movie_counts.get(d_norm, 0) + 1
 
@@ -307,7 +346,9 @@ def match_episodes(
         best_raw = 0.0
 
         for vid in inventory.videos:
-            score, reason = _score_pair(sub, vid, dir_slot_counts, dir_movie_counts)
+            score, reason = _score_pair(
+                sub, vid, dir_slot_counts, dir_movie_counts, dir_video_counts
+            )
             if score > best_raw:
                 best_raw = score
             if score >= 0.45:

@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import nullcontext
 from functools import lru_cache
 from pathlib import Path
 from typing import Callable
@@ -26,6 +27,12 @@ from mkv_hub.contracts import (
     ToolStatus,
     TrackType,
     normalize_mkv_language_tag,
+)
+from mkv_hub.iso_reader import (
+    is_iso_ref,
+    parse_iso_ref,
+    stage_iso_playlist_for_mux,
+    stage_iso_playlist_for_probe,
 )
 
 WINDOWS_DEFAULT_MKVMERGE_PATHS: tuple[str, ...] = (
@@ -458,6 +465,7 @@ def build_mkvmerge_command(
     mkvmerge_bin: str = "mkvmerge",
     output_path: str | None = None,
     external_path_overrides: dict[str, str] | None = None,
+    video_path_override: str | None = None,
     include_ui_language: bool = True,
     ui_language: str | None | object = _UNSET,
 ) -> list[str]:
@@ -494,7 +502,7 @@ def build_mkvmerge_command(
         if track.enabled and track.source_track_id is not None:
             cmd.extend(_track_flag_args(track.source_track_id, track))
 
-    cmd.append(plan.video.path)
+    cmd.append(video_path_override or plan.video.path)
 
     overrides = external_path_overrides or {}
     for track in plan.tracks:
@@ -787,19 +795,14 @@ class MkvmergeBackend:
     def detect_tools(self, settings: AppSettings | None = None) -> ToolStatus:
         return detect_tools(settings or self._settings)
 
-    def probe(self, video_path: str) -> MediaProbeResult:
-        if not Path(video_path).is_file():
-            raise FileNotFoundError(f"文件不存在: {video_path}")
-
-        status = self.detect_tools()
-        if not status.mkvmerge_available or not status.mkvmerge_path:
-            raise FileNotFoundError("缺少 mkvmerge")
-
-        probe_cmd = [status.mkvmerge_path]
-        ui_lang = _select_ui_language(status.mkvmerge_path)
+    def _probe_local_file(
+        self, mkvmerge_path: str, local_path: str, *, result_path: str
+    ) -> MediaProbeResult:
+        probe_cmd = [mkvmerge_path]
+        ui_lang = _select_ui_language(mkvmerge_path)
         if ui_lang:
             probe_cmd.extend(["--ui-language", ui_lang])
-        probe_cmd.extend(["-J", video_path])
+        probe_cmd.extend(["-J", local_path])
 
         proc = subprocess.run(
             probe_cmd,
@@ -813,7 +816,33 @@ class MkvmergeBackend:
             detail = (proc.stderr or proc.stdout or "").strip()
             raise RuntimeError(detail or f"mkvmerge -J 执行失败 ({proc.returncode})")
 
-        return _parse_probe_json(video_path, proc.stdout)
+        return _parse_probe_json(result_path, proc.stdout)
+
+    def probe(self, video_path: str) -> MediaProbeResult:
+        status = self.detect_tools()
+        if not status.mkvmerge_available or not status.mkvmerge_path:
+            if not is_iso_ref(video_path) and not Path(video_path).is_file():
+                raise FileNotFoundError(f"文件不存在: {video_path}")
+            raise FileNotFoundError("缺少 mkvmerge")
+
+        if is_iso_ref(video_path):
+            parsed = parse_iso_ref(video_path)
+            if parsed is None:
+                raise FileNotFoundError(f"文件不存在: {video_path}")
+            iso_path, inner_mpls = parsed
+            if not Path(iso_path).is_file():
+                raise FileNotFoundError(f"文件不存在: {iso_path}")
+            with stage_iso_playlist_for_probe(iso_path, inner_mpls) as staged_mpls:
+                return self._probe_local_file(
+                    status.mkvmerge_path, str(staged_mpls), result_path=video_path
+                )
+
+        if not Path(video_path).is_file():
+            raise FileNotFoundError(f"文件不存在: {video_path}")
+
+        return self._probe_local_file(
+            status.mkvmerge_path, video_path, result_path=video_path
+        )
 
     def mux(
         self,
@@ -840,7 +869,7 @@ class MkvmergeBackend:
 
         target_path, should_skip = resolve_output_target(
             plan.output_path,
-            [plan.video.path],
+            [plan.video.disc_root or plan.video.path],
             duplicate_policy,
         )
         if should_skip:
@@ -857,7 +886,31 @@ class MkvmergeBackend:
 
         command: list[str] = []
         try:
-            with tempfile.TemporaryDirectory(prefix="mkv_hub_sub_") as tmp_dir:
+            iso_ref_parsed = (
+                parse_iso_ref(plan.video.path) if is_iso_ref(plan.video.path) else None
+            )
+            if is_iso_ref(plan.video.path) and iso_ref_parsed is None:
+                return MuxResult(
+                    success=False,
+                    output_path=str(target_path),
+                    error_message="无效的 ISO 引用",
+                )
+            stage_ctx = (
+                stage_iso_playlist_for_mux(
+                    iso_ref_parsed[0],
+                    iso_ref_parsed[1],
+                    work_parent=target_path.parent,
+                    on_progress=on_progress,
+                    cancel_check=cancel_check,
+                )
+                if iso_ref_parsed is not None
+                else nullcontext((Path(plan.video.path), False))
+            )
+
+            with (
+                tempfile.TemporaryDirectory(prefix="mkv_hub_sub_") as tmp_dir,
+                stage_ctx as (staged_video_path, used_extraction),
+            ):
                 ext_overrides, _ = _prepare_transcoded_externals(plan, Path(tmp_dir))
                 ui_lang = _select_ui_language(status.mkvmerge_path)
                 command = build_mkvmerge_command(
@@ -865,6 +918,9 @@ class MkvmergeBackend:
                     mkvmerge_bin=status.mkvmerge_path,
                     output_path=str(tmp_output),
                     external_path_overrides=ext_overrides,
+                    video_path_override=(
+                        str(staged_video_path) if iso_ref_parsed is not None else None
+                    ),
                     ui_language=ui_lang,
                 )
 
@@ -878,8 +934,15 @@ class MkvmergeBackend:
                 output_lines: list[str] = []
                 last_progress = -1
 
-                def _drain_output() -> None:
+                def _report_mux_pct(raw_pct: int) -> None:
                     nonlocal last_progress
+                    mapped = (45 + int(raw_pct * 0.55)) if used_extraction else raw_pct
+                    if mapped != last_progress:
+                        last_progress = mapped
+                        if on_progress:
+                            on_progress(mapped)
+
+                def _drain_output() -> None:
                     assert proc.stdout is not None
                     buf = bytearray()
                     while True:
@@ -894,10 +957,8 @@ class MkvmergeBackend:
                                     if line:
                                         output_lines.append(line)
                                         pct = parse_mkvmerge_progress(line)
-                                        if pct is not None and pct != last_progress:
-                                            last_progress = pct
-                                            if on_progress:
-                                                on_progress(pct)
+                                        if pct is not None:
+                                            _report_mux_pct(pct)
                             else:
                                 buf.append(byte)
                     if buf:
@@ -905,10 +966,8 @@ class MkvmergeBackend:
                         if line:
                             output_lines.append(line)
                             pct = parse_mkvmerge_progress(line)
-                            if pct is not None and pct != last_progress:
-                                last_progress = pct
-                                if on_progress:
-                                    on_progress(pct)
+                            if pct is not None:
+                                _report_mux_pct(pct)
 
                 reader = threading.Thread(target=_drain_output, daemon=True)
                 reader.start()
@@ -965,6 +1024,13 @@ class MkvmergeBackend:
                     output_path=str(target_path),
                     command=command,
                 )
+        except InterruptedError:
+            return MuxResult(
+                success=False,
+                output_path=str(target_path),
+                error_message="已取消",
+                command=command,
+            )
         except Exception as exc:  # noqa: BLE001
             return MuxResult(
                 success=False,
@@ -1086,7 +1152,7 @@ class FakeMuxBackend:
 
         target_path, should_skip = resolve_output_target(
             plan.output_path,
-            [plan.video.path],
+            [plan.video.disc_root or plan.video.path],
             duplicate_policy,
         )
         if should_skip:

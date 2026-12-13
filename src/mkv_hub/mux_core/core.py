@@ -117,7 +117,7 @@ def _format_output_filename(
         template = (preset.filename_template or "{name}").strip() or "{name}"
         raw_filename = video.filename.strip()
         p_name = Path(raw_filename)
-        if video.source_type != "bdmv" and p_name.suffix.lower() in VIDEO_EXTENSIONS:
+        if video.source_type not in ("bdmv", "iso") and p_name.suffix.lower() in VIDEO_EXTENSIONS:
             stem = p_name.stem
         else:
             stem = raw_filename
@@ -129,7 +129,7 @@ def _format_output_filename(
         acodec = _primary_audio_codec_label(tracks, probe)
         group_token = (
             (video.project_name or stem)
-            if video.group_key.startswith("bdmv::")
+            if video.group_key.startswith(("bdmv::", "iso::"))
             else (video.group_key or "")
         )
         replacements = {
@@ -182,6 +182,14 @@ def _resolve_output_dir(
         return explicit
 
     v_path = Path(video.path)
+    if video.source_type == "iso":
+        if video.dir_path:
+            return video.dir_path
+        if video.disc_root:
+            disc_parent = Path(video.disc_root).parent
+            return str(disc_parent)
+        return str(v_path.parent)
+
     path_parts_low = [p.casefold() for p in v_path.parts]
     dir_parts_low = (
         [p.casefold() for p in Path(video.dir_path).parts] if video.dir_path else []
@@ -530,7 +538,7 @@ class MuxCore:
 
         if override and override.keep_original_subs is not None:
             keep_subs = override.keep_original_subs
-        elif video.source_type == "bdmv":
+        elif video.source_type in ("bdmv", "iso"):
             has_recommended_ext = False
             for b in bindings:
                 sub_chk = sub_assets_by_id.get(b.subtitle_id)
@@ -785,7 +793,7 @@ class MuxCore:
         )
         output_path = str(Path(output_dir) / output_filename)
         duplicate_conflict = Path(output_path).exists() or _same_path(
-            output_path, video.path
+            output_path, video.disc_root or video.path
         )
 
         # 4. Resolve font attachments strictly for currently enabled ASS tracks.

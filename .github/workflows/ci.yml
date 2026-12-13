@@ -65,12 +65,16 @@ jobs:
       - name: Build Docker image
         run: docker build -t mkv-hub:ci .
 
+      - name: Install ISO tooling for smoke test
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends genisoimage
+
       - name: Run Docker container smoke test
         shell: bash
         run: |
           set +e
           bash -eo pipefail <<'SMOKE' > smoke_output.log 2>&1
           SMOKE_DIR="$(mktemp -d)"
+          export SMOKE_DIR
           mkdir -p "$SMOKE_DIR/config" "$SMOKE_DIR/media" "$SMOKE_DIR/output"
           chmod 777 "$SMOKE_DIR/config" "$SMOKE_DIR/media" "$SMOKE_DIR/output"
 
@@ -97,6 +101,7 @@ jobs:
           python3 - <<'PY'
           import http.cookiejar
           import json
+          import os
           import subprocess
           import textwrap
           import time
@@ -421,6 +426,34 @@ jobs:
               check=True,
           )
 
+          smoke_dir = os.environ["SMOKE_DIR"]
+          subprocess.run(
+              [
+                  "genisoimage",
+                  "-udf",
+                  "-allow-limited-size",
+                  "-V",
+                  "TEST_ISO",
+                  "-o",
+                  f"{smoke_dir}/media/Test.ISO.2026.1080p.Blu-ray.iso",
+                  f"{smoke_dir}/media/Test.Movie.2026.1080p.Blu-ray.AVC-Group",
+              ],
+              check=True,
+          )
+
+          udfread_check = subprocess.check_output(
+              [
+                  "docker",
+                  "exec",
+                  "mkv-hub-ci",
+                  "python",
+                  "-c",
+                  "from mkv_hub.iso_reader import is_libudfread_available; assert is_libudfread_available(); print('udfread_ok')",
+              ],
+              text=True,
+          )
+          assert "udfread_ok" in udfread_check, udfread_check
+
           code, scan_res = req_json("POST", "/api/media/scan", {})
           assert code == 200, (code, scan_res)
           media_sources = (
@@ -439,6 +472,10 @@ jobs:
           ), media_sources
           assert any(
               s.get("name") == "Test.Movie.2026.1080p.Blu-ray.AVC-Group"
+              for s in media_sources
+          ), media_sources
+          assert any(
+              s.get("name") == "Test.ISO.2026.1080p.Blu-ray" and s.get("kind") == "iso"
               for s in media_sources
           ), media_sources
 
@@ -526,7 +563,45 @@ jobs:
           assert bdmv_audios[0]["language_tag"] == "spa", bdmv_audios
           assert bdmv_audios[0]["language_display"] == "西班牙语 (spa)", bdmv_audios
           assert all(t["track_name"] == "" for t in bdmv_plan["tracks"]), bdmv_plan["tracks"]
-          print("Docker smoke passed:", out_path, bdmv_plan["output_filename"], track_types)
+
+          code, iso_imported = req_json(
+              "POST",
+              "/api/import",
+              {"paths": ["/media/Test.ISO.2026.1080p.Blu-ray.iso"], "replace": True},
+          )
+          assert code == 200, code
+          assert len(iso_imported["videos"]) == 1, iso_imported["videos"]
+          iso_vid = iso_imported["groups"][0]["videos"][0]
+          iso_plan = iso_imported["plans_by_video"][iso_vid["id"]]
+          assert (iso_vid.get("source_type") or iso_plan.get("source_type")) == "iso", (iso_vid, iso_plan)
+          assert (iso_vid.get("playlist_name") or iso_plan.get("playlist_name")) == "00001.mpls", (iso_vid, iso_plan)
+          assert iso_plan["output_filename"] == "Test.ISO.2026.1080p.Blu-ray.mkv", iso_plan
+          iso_audios = [t for t in iso_plan["tracks"] if t["track_type"] == "audio"]
+          assert len(iso_audios) >= 1 and iso_audios[0]["language_tag"] == "spa", iso_audios
+
+          code, iso_started = req_json("POST", "/api/queue/start", {"video_ids": [iso_vid["id"]]})
+          assert code == 200, iso_started
+          deadline = time.monotonic() + 30.0
+          iso_jobs = []
+          while time.monotonic() < deadline:
+              code, q = req_json("GET", "/api/queue")
+              assert code == 200, q
+              iso_jobs = [j for j in q["queue"] if j["video_id"] == iso_vid["id"]]
+              if iso_jobs and all(j["status"] in {"done", "failed", "cancelled"} for j in iso_jobs):
+                  break
+              time.sleep(0.25)
+          assert iso_jobs and iso_jobs[-1]["status"] == "done", iso_jobs
+          iso_out_path = iso_jobs[-1]["output_path"]
+          assert iso_out_path == "/output/Test.ISO.2026.1080p.Blu-ray.mkv", iso_out_path
+          iso_probe_out = subprocess.check_output(
+              ["docker", "exec", "mkv-hub-ci", "mkvmerge", "-J", iso_out_path],
+              text=True,
+          )
+          iso_probe = json.loads(iso_probe_out)
+          iso_track_types = [t["type"] for t in iso_probe["tracks"]]
+          assert "video" in iso_track_types and "audio" in iso_track_types, iso_probe
+
+          print("Docker smoke passed:", out_path, bdmv_plan["output_filename"], iso_out_path, track_types)
           PY
           SMOKE
           rc=$?

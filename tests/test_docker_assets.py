@@ -18,7 +18,7 @@ class DockerAssetsTest(unittest.TestCase):
     def test_dockerfile_contains_required_instructions(self) -> None:
         text = _read_text("Dockerfile")
         self.assertIn("FROM python:3.12-slim", text)
-        for pkg in ("mkvtoolnix", "tini", "gosu", "ca-certificates"):
+        for pkg in ("mkvtoolnix", "libudfread0", "tini", "gosu", "ca-certificates"):
             self.assertIn(pkg, text)
         self.assertIn("--no-install-recommends", text)
         self.assertIn("/var/lib/apt/lists/*", text)
@@ -174,6 +174,9 @@ class DockerAssetsTest(unittest.TestCase):
             "Demo.01.chs.eng.ass",
             "/output/Demo.01.mkv",
             "Test.Movie.2026.1080p.Blu-ray.AVC-Group",
+            "Test.ISO.2026.1080p.Blu-ray",
+            "genisoimage",
+            "is_libudfread_available",
             "BACKUP",
             "00001.mpls",
             "00000.mpls",

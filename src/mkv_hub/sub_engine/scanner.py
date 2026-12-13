@@ -19,6 +19,7 @@ from mkv_hub.contracts import (
     SubtitleAsset,
     VideoAsset,
 )
+from mkv_hub.iso_reader import make_iso_ref, open_iso_fs
 from mkv_hub.sub_engine.fonts import scan_font_directories
 from mkv_hub.sub_engine.parser import build_video_group_key, parse_media_filename
 
@@ -74,15 +75,13 @@ def parse_mpls_clips(mpls_path: Path) -> list[str] | None:
     return clips
 
 
-def parse_mpls_info(
-    mpls_path: Path,
+def parse_mpls_info_bytes(
+    data: bytes,
+    playlist_name: str,
+    playlist_path: str,
     stream_sizes: dict[str, int] | None = None,
 ) -> BdmvPlaylistInfo | None:
     """Parse Blu-ray MPLS binary PlayItems, IN/OUT duration, PlaylistMark chapters, and score."""
-    try:
-        data = mpls_path.read_bytes()
-    except OSError:
-        return None
     if len(data) < 20 or data[:4] != b"MPLS":
         return None
 
@@ -149,14 +148,31 @@ def parse_mpls_info(
     feature_score = int(duration_seconds) * 1000 + size_bytes + chapter_count * 100
 
     return BdmvPlaylistInfo(
-        playlist_name=mpls_path.name,
-        playlist_path=str(mpls_path.resolve()),
+        playlist_name=playlist_name,
+        playlist_path=playlist_path,
         duration_seconds=round(duration_seconds, 3),
         size_bytes=size_bytes,
         chapter_count=chapter_count,
         clip_names=unique_clips,
         feature_score=feature_score,
         is_main_feature=False,
+    )
+
+
+def parse_mpls_info(
+    mpls_path: Path,
+    stream_sizes: dict[str, int] | None = None,
+) -> BdmvPlaylistInfo | None:
+    """Parse Blu-ray MPLS binary PlayItems, IN/OUT duration, PlaylistMark chapters, and score."""
+    try:
+        data = mpls_path.read_bytes()
+    except OSError:
+        return None
+    return parse_mpls_info_bytes(
+        data,
+        playlist_name=mpls_path.name,
+        playlist_path=str(mpls_path.resolve()),
+        stream_sizes=stream_sizes,
     )
 
 
@@ -182,6 +198,13 @@ def _find_enclosing_bdmv_root(path: Path) -> Path | None:
     return None
 
 
+def _parse_bdmt_title_text(text: str) -> str:
+    m = _BDMT_NAME_RE.search(text)
+    if m:
+        return html.unescape(re.sub(r"\s+", " ", m.group(1))).strip()
+    return ""
+
+
 def _read_bdmt_disc_title(bdmv_root: Path) -> str:
     meta_dir = _find_child_dir(bdmv_root, "meta")
     if meta_dir is None:
@@ -204,12 +227,36 @@ def _read_bdmt_disc_title(bdmv_root: Path) -> str:
             text = xml_file.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        m = _BDMT_NAME_RE.search(text)
-        if m:
-            title = html.unescape(re.sub(r"\s+", " ", m.group(1))).strip()
-            if title:
-                return title
+        title = _parse_bdmt_title_text(text)
+        if title:
+            return title
     return ""
+
+
+def _rank_bdmv_playlists(
+    parsed_playlists: list[BdmvPlaylistInfo],
+) -> list[BdmvPlaylistInfo]:
+    parsed_playlists.sort(
+        key=lambda pl: (-pl.feature_score, pl.playlist_name.casefold(), pl.playlist_name)
+    )
+
+    def _meets_feature_threshold(pl: BdmvPlaylistInfo) -> bool:
+        return (
+            pl.size_bytes >= _MIN_MAIN_PLAYLIST_BYTES
+            or pl.duration_seconds >= _MIN_MAIN_PLAYLIST_SECONDS
+        )
+
+    if any(_meets_feature_threshold(pl) for pl in parsed_playlists):
+        candidates = [pl for pl in parsed_playlists if _meets_feature_threshold(pl)]
+        if not candidates:
+            candidates = [parsed_playlists[0]]
+    else:
+        candidates = list(parsed_playlists)
+
+    candidates = candidates[:_MAX_CANDIDATE_PLAYLISTS]
+    for idx, pl in enumerate(candidates):
+        pl.is_main_feature = idx == 0
+    return candidates
 
 
 def _resolve_bdmv_project_name(bdmv_root: Path, disc_dir: Path) -> str:
@@ -289,6 +336,7 @@ def scan_sources(paths: list[str]) -> ScanInventory:
     seen_files: set[str] = set()
     seen_font_dirs: set[str] = set()
     analyzed_bdmv_roots: set[str] = set()
+    analyzed_iso_paths: set[str] = set()
 
     def _register_bdmv_disc(bdmv_root: Path) -> None:
         bdmv_resolved = bdmv_root.resolve()
@@ -334,26 +382,7 @@ def scan_sources(paths: list[str]) -> ScanInventory:
         if not parsed_playlists:
             return
 
-        parsed_playlists.sort(
-            key=lambda pl: (-pl.feature_score, pl.playlist_name.casefold(), pl.playlist_name)
-        )
-
-        def _meets_feature_threshold(pl: BdmvPlaylistInfo) -> bool:
-            return (
-                pl.size_bytes >= _MIN_MAIN_PLAYLIST_BYTES
-                or pl.duration_seconds >= _MIN_MAIN_PLAYLIST_SECONDS
-            )
-
-        if any(_meets_feature_threshold(pl) for pl in parsed_playlists):
-            candidates = [pl for pl in parsed_playlists if _meets_feature_threshold(pl)]
-            if not candidates:
-                candidates = [parsed_playlists[0]]
-        else:
-            candidates = list(parsed_playlists)
-
-        candidates = candidates[:_MAX_CANDIDATE_PLAYLISTS]
-        for idx, pl in enumerate(candidates):
-            pl.is_main_feature = idx == 0
+        candidates = _rank_bdmv_playlists(parsed_playlists)
 
         main_pl = candidates[0]
         disc_dir = bdmv_resolved.parent
@@ -382,6 +411,127 @@ def scan_sources(paths: list[str]) -> ScanInventory:
             )
         )
 
+    def _register_iso_disc(iso_path: Path) -> None:
+        resolved = iso_path.resolve()
+        if _is_inside_bdmv_or_cert_backup(resolved):
+            return
+        iso_resolved = str(resolved)
+        iso_norm = os.path.normcase(iso_resolved)
+        if iso_norm in analyzed_iso_paths:
+            return
+        analyzed_iso_paths.add(iso_norm)
+
+        try:
+            iso_size = resolved.stat().st_size
+        except OSError:
+            iso_size = 0
+
+        try:
+            fs = open_iso_fs(resolved)
+        except (OSError, RuntimeError, ValueError):
+            return
+
+        with fs:
+            pl_rel = fs.resolve_path(("BDMV", "PLAYLIST"))
+            if pl_rel is None:
+                return
+
+            mpls_names = sorted(
+                (
+                    name
+                    for name, is_dir in fs.list_dir(pl_rel)
+                    if not is_dir and name.casefold().endswith(".mpls")
+                ),
+                key=lambda n: n.casefold(),
+            )
+            if not mpls_names:
+                return
+
+            stream_sizes: dict[str, int] = {}
+            stream_rel = fs.resolve_path(("BDMV", "STREAM"))
+            if stream_rel is not None:
+                for name, is_dir in fs.list_dir(stream_rel):
+                    if not is_dir and name.casefold().endswith(".m2ts"):
+                        try:
+                            stream_sizes[Path(name).stem.casefold()] = fs.file_size(
+                                f"{stream_rel}/{name}"
+                            )
+                        except OSError:
+                            pass
+
+            parsed_playlists: list[BdmvPlaylistInfo] = []
+            for mpls_name in mpls_names:
+                inner_mpls = f"{pl_rel}/{mpls_name}"
+                try:
+                    data = fs.read_bytes(inner_mpls)
+                except OSError:
+                    continue
+                info = parse_mpls_info_bytes(
+                    data,
+                    playlist_name=mpls_name,
+                    playlist_path=make_iso_ref(iso_resolved, inner_mpls),
+                    stream_sizes=stream_sizes,
+                )
+                if info is not None:
+                    parsed_playlists.append(info)
+
+            if not parsed_playlists:
+                return
+
+            candidates = _rank_bdmv_playlists(parsed_playlists)
+            main_pl = candidates[0]
+
+            raw_stem = resolved.stem.strip()
+            if raw_stem and raw_stem.casefold() not in _GENERIC_DISC_NAMES:
+                project_name = raw_stem
+            else:
+                project_name = ""
+                dl_rel = fs.resolve_path(("BDMV", "META", "DL"))
+                if dl_rel is not None:
+                    xml_names = sorted(
+                        name
+                        for name, is_dir in fs.list_dir(dl_rel)
+                        if not is_dir
+                        and name.casefold().startswith("bdmt_")
+                        and name.casefold().endswith(".xml")
+                    )
+                    for xml_name in xml_names:
+                        try:
+                            xml_text = fs.read_bytes(f"{dl_rel}/{xml_name}").decode(
+                                "utf-8", errors="replace"
+                            )
+                        except OSError:
+                            continue
+                        title = _parse_bdmt_title_text(xml_text)
+                        if title:
+                            project_name = title
+                            break
+                if not project_name:
+                    project_name = fs.volume_id().strip() or raw_stem or "BluRay"
+
+        parent_str = str(resolved.parent)
+        _collect_neighbor_font_dirs(resolved.parent, seen_font_dirs, font_dirs)
+
+        videos.append(
+            VideoAsset(
+                id=_deterministic_id("v", iso_resolved),
+                path=main_pl.playlist_path,
+                filename=project_name,
+                dir_path=parent_str,
+                group_key=f"iso::{iso_norm}",
+                clean_title=project_name,
+                episode_key=EpisodeKey(kind="movie"),
+                source_type="iso",
+                project_name=project_name,
+                disc_root=iso_resolved,
+                playlist_name=main_pl.playlist_name,
+                duration_seconds=main_pl.duration_seconds,
+                size_bytes=main_pl.size_bytes or iso_size,
+                chapter_count=main_pl.chapter_count,
+                playlists=candidates,
+            )
+        )
+
     def _register_file(fpath: Path) -> None:
         if not fpath.is_file():
             return
@@ -396,6 +546,9 @@ def scan_sources(paths: list[str]) -> ScanInventory:
         seen_files.add(norm)
 
         ext = resolved.suffix.lower()
+        if ext == ".iso":
+            _register_iso_disc(resolved)
+            return
         dir_str = str(resolved.parent)
 
         _collect_neighbor_font_dirs(resolved.parent, seen_font_dirs, font_dirs)

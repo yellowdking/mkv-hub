@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import mkv_hub.mux_core as _mux_core_mod
+from mkv_hub.iso_reader import inspect_iso_error
 from mkv_hub.contracts import (
     DEFAULT_PRIORITY_KEY,
     DEFAULT_PRIORITY_PRESETS,
@@ -324,7 +325,7 @@ class AppService:
             try:
                 sources = self.list_media_sources()
                 muxable = [
-                    s for s in sources if s.get("kind") in ("bdmv", "folder", "video")
+                    s for s in sources if s.get("kind") in ("bdmv", "iso", "folder", "video")
                 ]
                 if muxable:
                     self.import_paths([muxable[0]["path"]], replace=True)
@@ -650,6 +651,7 @@ class AppService:
             if not existing:
                 raise ValueError("路径不存在")
 
+            prev_imported = list(self._imported_paths)
             if replace:
                 self._imported_paths = list(dict.fromkeys(existing))
                 self._probes.clear()
@@ -664,6 +666,33 @@ class AppService:
                         self._imported_paths.append(p)
 
             self._rebuild_match_and_plans()
+            if len(existing) == 1 and Path(existing[0]).suffix.lower() == ".iso":
+                single_iso = existing[0]
+                if not self._inventory.videos:
+                    if replace:
+                        self._imported_paths.clear()
+                        self._rebuild_match_and_plans()
+                    else:
+                        self._imported_paths = prev_imported
+                        self._rebuild_match_and_plans()
+                    raise ValueError(inspect_iso_error(single_iso))
+                if not self._use_mock and len(self._inventory.videos) == 1:
+                    iso_vid = self._inventory.videos[0]
+                    iso_probe = self._probes.get(iso_vid.id)
+                    if (
+                        getattr(iso_vid, "source_type", "") == "iso"
+                        and (iso_probe is None or not iso_probe.tracks)
+                    ):
+                        iso_err = inspect_iso_error(single_iso)
+                        if "加密" in iso_err:
+                            if replace:
+                                self._imported_paths.clear()
+                            else:
+                                self._imported_paths = prev_imported
+                            self._probes.clear()
+                            self._plans_by_video.clear()
+                            self._rebuild_match_and_plans()
+                            raise ValueError(iso_err)
             return self.get_state()
 
     def rematch(self) -> dict[str, Any]:
@@ -687,7 +716,7 @@ class AppService:
 
     def _apply_saved_playlist_overrides(self) -> None:
         for video in self._inventory.videos:
-            if getattr(video, "source_type", "file") != "bdmv":
+            if getattr(video, "source_type", "file") not in ("bdmv", "iso"):
                 continue
             ov = self._overrides_by_video.get(video.id)
             pl_name = getattr(ov, "playlist_name", None) if ov is not None else None
@@ -889,7 +918,7 @@ class AppService:
 
             if "playlist_name" in payload and payload["playlist_name"] is not None:
                 req_pl = str(payload["playlist_name"]).strip()
-                if req_pl and getattr(video, "source_type", "file") == "bdmv":
+                if req_pl and getattr(video, "source_type", "file") in ("bdmv", "iso"):
                     playlists = getattr(video, "playlists", None) or []
                     matched_pl = next(
                         (
@@ -1123,7 +1152,7 @@ class AppService:
             if video is None:
                 raise KeyError("未找到视频")
             self._overrides_by_video.pop(video_id, None)
-            if getattr(video, "source_type", "file") == "bdmv":
+            if getattr(video, "source_type", "file") in ("bdmv", "iso"):
                 playlists = getattr(video, "playlists", None) or []
                 if playlists:
                     main_pl = next(
@@ -1672,7 +1701,7 @@ class AppService:
         meta = self._video_media_meta(plan.video)
         display_title = (
             meta["project_name"]
-            if meta["source_type"] == "bdmv"
+            if meta["source_type"] in ("bdmv", "iso")
             else plan.video.filename
         )
         return {

@@ -30,7 +30,7 @@ def _resolve_job_title(plan: EpisodePlan, title: str | None = None) -> str:
             return cleaned
 
     out_name = (plan.output_filename or "").strip()
-    if plan.video.source_type == "bdmv":
+    if plan.video.source_type in ("bdmv", "iso"):
         base = out_name[:-4] if out_name.lower().endswith(".mkv") else out_name
         if base and not _MPLS_NAME_RE.match(base):
             return base
