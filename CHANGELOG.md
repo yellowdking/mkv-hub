@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0] - 2026-12-13
+
+- 新增 `dependencies.toml` 统一依赖清单与 `Dockerfile` 构建参数化（`PYTHON_IMAGE` / `MKVTOOLNIX_PKG` / `LIBUDFREAD_PKG` 等），并配置 `.github/dependabot.yml` 周期检查及全套 Node 24 原生 GitHub Actions 升级
+- 新增 `mkv_hub.toolchain` 工具链与能力协商层：集中处理 `mkvmerge` / `ffmpeg` / `makemkvcon` / `libudfread` 发现、`MKV_HUB_*` 路径环境变量覆写、`mkvmerge` 版本参数兼容适配及 `mkv-hub --check-deps` 依赖诊断入口
+- 重构 `iso_reader` 为可扩展后端注册表（`IsoBackendProvider`）并支持 `MKV_HUB_UDFREAD_LIB` 覆写
+- 统一 MakeMKV 默认配置与容器启动引导至 `mkv_hub.mux_core.makemkv --bootstrap`，消除 `entrypoint.sh` 配置漂移
+
 ## [1.1.2] - 2026-12-13
 
 - 输出文件名输入框默认不再附带 `.mkv` 后缀，粘贴含或不含 `.mkv` 的文件名均自动规范化并正确输出 `.mkv`

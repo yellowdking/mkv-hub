@@ -34,10 +34,14 @@ from mkv_hub.iso_reader import (
     stage_iso_playlist_for_mux,
     stage_iso_playlist_for_probe,
 )
-
-WINDOWS_DEFAULT_MKVMERGE_PATHS: tuple[str, ...] = (
-    r"C:\Program Files\MKVToolNix\mkvmerge.exe",
-    r"C:\Program Files (x86)\MKVToolNix\mkvmerge.exe",
+from mkv_hub.toolchain import (
+    WINDOWS_DEFAULT_MKVMERGE_PATHS,
+    MkvmergeCapabilities,
+    detect_tools as _toolchain_detect_tools,
+    parse_ui_language_list,
+    read_mkvmerge_version,
+    resolve_executable,
+    resolve_mkvmerge_capabilities,
 )
 
 _PROGRESS_RE = re.compile(r"(?:Progress|进度|#GUI#progress)\s*[:：]?\s*(\d{1,3})\s*%")
@@ -67,25 +71,7 @@ def _resolve_executable(
     binary_names: tuple[str, ...],
     fallback_paths: tuple[str, ...] = (),
 ) -> str:
-    candidate = configured_path.strip()
-    if candidate:
-        p = Path(candidate)
-        if p.is_file():
-            return str(p)
-        resolved = shutil.which(candidate)
-        if resolved:
-            return resolved
-
-    for name in binary_names:
-        resolved = shutil.which(name)
-        if resolved:
-            return resolved
-
-    for fallback in fallback_paths:
-        if Path(fallback).is_file():
-            return fallback
-
-    return ""
+    return resolve_executable(configured_path, binary_names, fallback_paths)
 
 
 _UNSET = object()
@@ -112,64 +98,18 @@ def _select_ui_language(mkvmerge_path: str) -> str | None:
     if proc.returncode != 0:
         return None
 
-    output = proc.stdout or proc.stderr or ""
-    codes: set[str] = set()
-    for line in output.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.endswith((":", "：")):
-            continue
-        code = stripped.split(None, 1)[0]
-        if code:
-            codes.add(code)
-
-    for preferred in ("en", "en_US"):
-        if preferred in codes:
-            return preferred
-    return None
+    return parse_ui_language_list(proc.stdout or proc.stderr or "")
 
 
 def _read_mkvmerge_version(mkvmerge_path: str) -> str:
-    try:
-        proc = subprocess.run(
-            [mkvmerge_path, "--version"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    if proc.returncode != 0:
-        return ""
-    output = (proc.stdout or proc.stderr or "").strip()
-    return output.splitlines()[0].strip() if output else ""
+    return read_mkvmerge_version(mkvmerge_path)
 
 
 def detect_tools(settings: AppSettings | None = None) -> ToolStatus:
-    """Detect mkvmerge (required) and ffmpeg (optional)."""
-    cfg = settings or AppSettings()
-    mkvmerge_path = _resolve_executable(
-        cfg.mkvmerge_path,
-        ("mkvmerge", "mkvmerge.exe"),
-        WINDOWS_DEFAULT_MKVMERGE_PATHS,
-    )
-    mkvmerge_version = _read_mkvmerge_version(mkvmerge_path) if mkvmerge_path else ""
-    mkvmerge_available = bool(mkvmerge_path and mkvmerge_version)
-
-    ffmpeg_path = _resolve_executable(
-        cfg.ffmpeg_path,
-        ("ffmpeg", "ffmpeg.exe"),
-    )
-    ffmpeg_available = bool(ffmpeg_path)
-
-    return ToolStatus(
-        mkvmerge_available=mkvmerge_available,
-        mkvmerge_path=mkvmerge_path,
-        mkvmerge_version=mkvmerge_version,
-        ffmpeg_available=ffmpeg_available,
-        ffmpeg_path=ffmpeg_path,
+    """Detect mkvmerge (required) and optional external tools/libraries."""
+    return _toolchain_detect_tools(
+        settings,
+        mkvmerge_version_reader=_read_mkvmerge_version,
     )
 
 
@@ -445,16 +385,22 @@ def _embedded_track_selection_args(
     return []
 
 
-def _track_flag_args(track_id: int, track: PlannedTrack) -> list[str]:
+def _track_flag_args(
+    track_id: int,
+    track: PlannedTrack,
+    *,
+    capabilities: MkvmergeCapabilities | None = None,
+) -> list[str]:
+    caps = capabilities or resolve_mkvmerge_capabilities()
     lang = (track.bcp47 or track.iso639_2 or "und").strip() or "und"
     return [
         "--track-name",
         f"{track_id}:{track.track_name}",
         "--language",
         f"{track_id}:{lang}",
-        "--default-track-flag",
+        caps.default_track_flag,
         f"{track_id}:{'yes' if track.is_default else 'no'}",
-        "--forced-display-flag",
+        caps.forced_display_flag,
         f"{track_id}:{'yes' if track.is_forced else 'no'}",
     ]
 
@@ -468,8 +414,10 @@ def build_mkvmerge_command(
     video_path_override: str | None = None,
     include_ui_language: bool = True,
     ui_language: str | None | object = _UNSET,
+    capabilities: MkvmergeCapabilities | None = None,
 ) -> list[str]:
     """Construct an mkvmerge CLI argument vector for an EpisodePlan."""
+    caps = capabilities or resolve_mkvmerge_capabilities()
     cmd: list[str] = [mkvmerge_bin]
     if include_ui_language:
         resolved_lang = (
@@ -500,7 +448,9 @@ def build_mkvmerge_command(
 
     for track in embedded:
         if track.enabled and track.source_track_id is not None:
-            cmd.extend(_track_flag_args(track.source_track_id, track))
+            cmd.extend(
+                _track_flag_args(track.source_track_id, track, capabilities=caps)
+            )
 
     cmd.append(video_path_override or plan.video.path)
 
@@ -509,7 +459,7 @@ def build_mkvmerge_command(
         if track.source != "external" or not track.enabled:
             continue
         effective_path = overrides.get(track.track_key, track.source_path)
-        cmd.extend(_track_flag_args(0, track))
+        cmd.extend(_track_flag_args(0, track, capabilities=caps))
         cmd.append(effective_path)
 
     for font_path in plan.attached_fonts:
@@ -796,13 +746,19 @@ class MkvmergeBackend:
         return detect_tools(settings or self._settings)
 
     def _probe_local_file(
-        self, mkvmerge_path: str, local_path: str, *, result_path: str
+        self,
+        mkvmerge_path: str,
+        local_path: str,
+        *,
+        result_path: str,
+        capabilities: MkvmergeCapabilities | None = None,
     ) -> MediaProbeResult:
+        caps = capabilities or resolve_mkvmerge_capabilities()
         probe_cmd = [mkvmerge_path]
         ui_lang = _select_ui_language(mkvmerge_path)
         if ui_lang:
             probe_cmd.extend(["--ui-language", ui_lang])
-        probe_cmd.extend(["-J", local_path])
+        probe_cmd.extend([caps.json_identify_flag, local_path])
 
         proc = subprocess.run(
             probe_cmd,
@@ -825,6 +781,7 @@ class MkvmergeBackend:
                 raise FileNotFoundError(f"文件不存在: {video_path}")
             raise FileNotFoundError("缺少 mkvmerge")
 
+        caps = resolve_mkvmerge_capabilities(status.mkvmerge_version)
         if is_iso_ref(video_path):
             parsed = parse_iso_ref(video_path)
             if parsed is None:
@@ -834,14 +791,20 @@ class MkvmergeBackend:
                 raise FileNotFoundError(f"文件不存在: {iso_path}")
             with stage_iso_playlist_for_probe(iso_path, inner_mpls) as staged_mpls:
                 return self._probe_local_file(
-                    status.mkvmerge_path, str(staged_mpls), result_path=video_path
+                    status.mkvmerge_path,
+                    str(staged_mpls),
+                    result_path=video_path,
+                    capabilities=caps,
                 )
 
         if not Path(video_path).is_file():
             raise FileNotFoundError(f"文件不存在: {video_path}")
 
         return self._probe_local_file(
-            status.mkvmerge_path, video_path, result_path=video_path
+            status.mkvmerge_path,
+            video_path,
+            result_path=video_path,
+            capabilities=caps,
         )
 
     def mux(
@@ -913,6 +876,10 @@ class MkvmergeBackend:
             ):
                 ext_overrides, _ = _prepare_transcoded_externals(plan, Path(tmp_dir))
                 ui_lang = _select_ui_language(status.mkvmerge_path)
+                caps = resolve_mkvmerge_capabilities(
+                    status.mkvmerge_version,
+                    ui_language=ui_lang,
+                )
                 command = build_mkvmerge_command(
                     plan,
                     mkvmerge_bin=status.mkvmerge_path,
@@ -922,6 +889,7 @@ class MkvmergeBackend:
                         str(staged_video_path) if iso_ref_parsed is not None else None
                     ),
                     ui_language=ui_lang,
+                    capabilities=caps,
                 )
 
                 proc = subprocess.Popen(

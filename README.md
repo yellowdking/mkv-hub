@@ -60,6 +60,12 @@ docker compose up -d
   - `MAKEMKV_KEY`：启动时写入 `/config/settings.conf` 的 MakeMKV Key
   - `PUID` / `PGID`：容器进程运行 UID/GID
 
+## 依赖管理与升级
+
+- 外部依赖与基础镜像清单集中维护在 `dependencies.toml`，`Dockerfile` 通过 `--build-arg` 参数化构建（如 `PYTHON_IMAGE`、`MKVTOOLNIX_PKG`、`LIBUDFREAD_PKG`、`EXTRA_APT_PACKAGES`），可按需在 `docker build` 或 GitHub Actions `Docker Publish` 手动触发时覆写升级
+- 可运行 `mkv-hub --check-deps` 输出当前环境外部依赖版本、能力协商与 ISO 读取后端诊断 JSON
+- 运行时外部依赖路径支持环境变量覆写：`MKV_HUB_MKVMERGE_PATH`、`MKV_HUB_FFMPEG_PATH`、`MKV_HUB_UDFREAD_LIB`、`MKV_HUB_MAKEMKVCON_PATH`
+
 ## 测试与检查
 
 ```bash

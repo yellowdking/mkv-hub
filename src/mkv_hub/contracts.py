@@ -632,13 +632,17 @@ class AppSettings:
 
 @dataclass(slots=True)
 class ToolStatus:
-    """Detected availability of external CLI binaries."""
+    """Detected availability of external CLI binaries and native libraries."""
 
     mkvmerge_available: bool = False
     mkvmerge_path: str = ""
     mkvmerge_version: str = ""
     ffmpeg_available: bool = False
     ffmpeg_path: str = ""
+    makemkvcon_available: bool = False
+    makemkvcon_path: str = ""
+    udfread_available: bool = False
+    udfread_path: str = ""
 
 
 @dataclass(slots=True)

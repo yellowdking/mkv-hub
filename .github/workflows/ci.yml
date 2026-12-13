@@ -16,10 +16,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -60,7 +60,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Build Docker image
         run: docker build -t mkv-hub:ci .
@@ -453,6 +453,14 @@ jobs:
               text=True,
           )
           assert "udfread_ok" in udfread_check, udfread_check
+
+          deps_raw = subprocess.check_output(
+              ["docker", "exec", "mkv-hub-ci", "mkv-hub", "--check-deps"],
+              text=True,
+          )
+          deps_report = json.loads(deps_raw)
+          assert deps_report["mkvmerge"]["available"] is True, deps_report
+          assert deps_report["udfread"]["available"] is True, deps_report
 
           code, scan_res = req_json("POST", "/api/media/scan", {})
           assert code == 200, (code, scan_res)

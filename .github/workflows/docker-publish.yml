@@ -9,6 +9,23 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      python_image:
+        description: "Override base Python Docker image (optional)"
+        required: false
+        default: ""
+      mkvtoolnix_pkg:
+        description: "Override mkvtoolnix apt package spec (optional)"
+        required: false
+        default: ""
+      libudfread_pkg:
+        description: "Override libudfread apt package spec (optional)"
+        required: false
+        default: ""
+      extra_apt_packages:
+        description: "Extra apt packages to install (optional)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -23,7 +40,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Validate Docker Hub credentials
         shell: bash
@@ -34,14 +51,19 @@ jobs:
           fi
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Resolve image metadata
         id: meta
         shell: bash
+        env:
+          INPUT_PYTHON_IMAGE: ${{ inputs.python_image }}
+          INPUT_MKVTOOLNIX_PKG: ${{ inputs.mkvtoolnix_pkg }}
+          INPUT_LIBUDFREAD_PKG: ${{ inputs.libudfread_pkg }}
+          INPUT_EXTRA_APT_PACKAGES: ${{ inputs.extra_apt_packages }}
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
@@ -63,27 +85,42 @@ jobs:
             echo "ghcr.io/yellowdking/mkv-hub:${SEMVER}"
             echo "ghcr.io/yellowdking/mkv-hub:${MAJOR_MINOR}"
             echo "EOF"
+            echo "build_args<<EOF"
+            if [ -n "${INPUT_PYTHON_IMAGE}" ]; then
+              echo "PYTHON_IMAGE=${INPUT_PYTHON_IMAGE}"
+            fi
+            if [ -n "${INPUT_MKVTOOLNIX_PKG}" ]; then
+              echo "MKVTOOLNIX_PKG=${INPUT_MKVTOOLNIX_PKG}"
+            fi
+            if [ -n "${INPUT_LIBUDFREAD_PKG}" ]; then
+              echo "LIBUDFREAD_PKG=${INPUT_LIBUDFREAD_PKG}"
+            fi
+            if [ -n "${INPUT_EXTRA_APT_PACKAGES}" ]; then
+              echo "EXTRA_APT_PACKAGES=${INPUT_EXTRA_APT_PACKAGES}"
+            fi
+            echo "EOF"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Login to Docker Hub
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           username: ${{ env.DH_USER }}
           password: ${{ env.DH_TOKEN }}
 
       - name: Login to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push multi-arch Docker images
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: true
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.meta.outputs.tags }}
+          build-args: ${{ steps.meta.outputs.build_args }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

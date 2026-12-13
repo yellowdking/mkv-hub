@@ -11,6 +11,8 @@ import urllib.request
 from pathlib import Path
 from uuid import uuid4
 
+from mkv_hub import __version__
+
 MAKEMKV_BETA_KEY_URL = "https://forum.makemkv.com/forum/viewtopic.php?f=5&t=1053"
 BUILTIN_ENCRYPTED_MAKEMKV_KEY = "v1$600000$94e29162b5cc2706adae8a95256d1916$eca873b9f03d227742d68e75a886685c$05e0c169100a72857b993b2a9d4537ddd70b08a47ffeceb25f222a7c6ac85eda025bfda4d8a3898c7874ba7b7ba6ffe8ac6e7abf72c3ed0c07badfb6f8be4ee24d12d5ce$61da7b6b7a0ca15d4f8ba91947cb30774fe6f62c55876b997aba544acb7a948a"
 
@@ -26,13 +28,22 @@ _DEFAULT_NOCORE_PROFILE_XML = """<?xml version="1.0" encoding="utf-8"?>
         insertFirstChapterIfMissing="false"
     />
     <profileSettings
-        app_DefaultSelectionString="-sel:all,+sel:(favlang|nolang|single),-sel:(havemulti|havecore),-sel:mvcvideo,=100:all,-10:favlang"
+        app_DefaultSelectionString="+sel:all,-sel:core"
     />
 </profile>
 """
 
 _DEFAULT_SETTINGS_CONF = """# MakeMKV settings
 app_DefaultProfileName = "NoCore"
+"""
+
+_CONTAINER_SETTINGS_CONF = """# MakeMKV settings
+app_DataDir="/config/data"
+app_DefaultProfileName = "NoCore"
+app_DefaultSelectionString="+sel:all,-sel:core"
+app_DestinationDir="/output"
+app_DestinationType="2"
+app_UpdateEnable="0"
 """
 
 _KEY_LINE_RE = re.compile(r"^\s*app_Key\s*=")
@@ -56,20 +67,60 @@ def _write_text_atomic(target: Path, content: str) -> None:
                 pass
 
 
-def ensure_makemkv_defaults(config_dir: str | Path) -> tuple[Path, Path]:
-    """Write nocore.mmcp.xml and default settings.conf in config_dir if missing."""
+def ensure_makemkv_defaults(
+    config_dir: str | Path,
+    *,
+    container_mode: bool | None = None,
+) -> tuple[Path, Path]:
+    """Write nocore.mmcp.xml and default settings.conf in config_dir if missing or empty."""
+    is_container = (
+        os.environ.get("MKV_HUB_CONTAINER", "").strip() == "1"
+        if container_mode is None
+        else bool(container_mode)
+    )
     root = Path(config_dir)
     root.mkdir(parents=True, exist_ok=True)
+    if is_container:
+        (root / "data").mkdir(parents=True, exist_ok=True)
 
     profile_path = root / "nocore.mmcp.xml"
-    if not profile_path.exists():
+    if not profile_path.exists() or profile_path.stat().st_size == 0:
         _write_text_atomic(profile_path, _DEFAULT_NOCORE_PROFILE_XML)
 
     settings_path = root / "settings.conf"
-    if not settings_path.exists():
-        _write_text_atomic(settings_path, _DEFAULT_SETTINGS_CONF)
+    if not settings_path.exists() or settings_path.stat().st_size == 0:
+        default_conf = (
+            _CONTAINER_SETTINGS_CONF if is_container else _DEFAULT_SETTINGS_CONF
+        )
+        _write_text_atomic(settings_path, default_conf)
+
+    if is_container:
+        dot_dir = root / ".MakeMKV"
+        if not dot_dir.exists() and not dot_dir.is_symlink():
+            try:
+                dot_dir.symlink_to(root)
+            except OSError:
+                pass
 
     return settings_path, profile_path
+
+
+def bootstrap_makemkv_config(
+    config_dir: str | Path,
+    *,
+    raw_key: str = "",
+    container_mode: bool = True,
+) -> tuple[Path, Path, str]:
+    """Ensure MakeMKV defaults exist and optionally configure app_Key from raw_key."""
+    settings_path, profile_path = ensure_makemkv_defaults(
+        config_dir, container_mode=container_mode
+    )
+    cleaned_key = raw_key.strip()
+    if not cleaned_key:
+        return settings_path, profile_path, ""
+    resolved_key, key_kind = resolve_makemkv_key_input(cleaned_key)
+    set_makemkv_key(resolved_key, settings_path)
+    return settings_path, profile_path, key_kind
 
 
 def set_makemkv_key(key: str, settings_conf: str | Path) -> Path:
@@ -117,10 +168,14 @@ def refresh_makemkv_beta_key(
     timeout: float = 10.0,
 ) -> str:
     """Fetch the current MakeMKV beta key from the official forum and write it to settings.conf."""
+    target_url = (
+        os.environ.get("MKV_HUB_MAKEMKV_BETA_KEY_URL", "").strip()
+        or MAKEMKV_BETA_KEY_URL
+    )
     req = urllib.request.Request(
-        MAKEMKV_BETA_KEY_URL,
+        target_url,
         headers={
-            "User-Agent": "Mozilla/5.0 (compatible; mkv-hub/1.0.0)",
+            "User-Agent": f"Mozilla/5.0 (compatible; mkv-hub/{__version__})",
         },
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -281,3 +336,38 @@ def resolve_makemkv_key_input(raw_value: str) -> tuple[str, str]:
     if is_direct_makemkv_key(cleaned):
         return (cleaned, "beta" if cleaned.lower().startswith("t-") else "registered")
     raise ValueError("口令或密钥无效")
+
+
+def _main() -> int:
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(description="MakeMKV config bootstrap helper")
+    parser.add_argument(
+        "--bootstrap",
+        metavar="CONFIG_DIR",
+        help="Initialize MakeMKV defaults and optional MAKEMKV_KEY in CONFIG_DIR",
+    )
+    args = parser.parse_args()
+    if args.bootstrap:
+        ensure_makemkv_defaults(args.bootstrap, container_mode=True)
+        raw_key = os.environ.get("MAKEMKV_KEY", "").strip()
+        if raw_key:
+            try:
+                _, _, key_kind = bootstrap_makemkv_config(
+                    args.bootstrap, raw_key=raw_key, container_mode=True
+                )
+                print(
+                    f"[entrypoint] configured MakeMKV app_Key ({key_kind})",
+                    file=sys.stderr,
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"[entrypoint] warning: ignored invalid MAKEMKV_KEY ({type(exc).__name__}: {exc})",
+                    file=sys.stderr,
+                )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

@@ -12,8 +12,9 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Any, Callable, Iterator
 from uuid import uuid4
 
 ISO_REF_PREFIX = "iso://"
@@ -29,7 +30,7 @@ _UDF_DT_DIR = 1
 _UDF_DT_REG = 2
 _UDF_SEEK_SET = 0
 
-_LIBUDFREAD_CACHE: tuple[bool, object | None] | None = None
+_LIBUDFREAD_CACHE: tuple[bool, object | None, str] | None = None
 
 
 def is_iso_ref(path: str | None) -> bool:
@@ -204,6 +205,9 @@ def _load_libudfread() -> object | None:
         return _LIBUDFREAD_CACHE[1]
 
     candidates: list[str] = []
+    env_lib = os.environ.get("MKV_HUB_UDFREAD_LIB", "").strip()
+    if env_lib:
+        candidates.append(env_lib)
     found = ctypes.util.find_library("udfread")
     if found:
         candidates.append(found)
@@ -222,6 +226,7 @@ def _load_libudfread() -> object | None:
     )
 
     loaded = None
+    loaded_path = ""
     for cand in candidates:
         try:
             lib = ctypes.CDLL(cand)
@@ -269,17 +274,32 @@ def _load_libudfread() -> object | None:
             lib.udfread_file_read.restype = ctypes.c_ssize_t
 
             loaded = lib
+            loaded_path = cand
             break
         except AttributeError:
             continue
 
-    _LIBUDFREAD_CACHE = (loaded is not None, loaded)
+    _LIBUDFREAD_CACHE = (loaded is not None, loaded, loaded_path)
     return loaded
 
 
 def is_libudfread_available() -> bool:
     """Return True if VideoLAN libudfread shared library is loadable."""
     return _load_libudfread() is not None
+
+
+def get_libudfread_path() -> str:
+    """Return resolved libudfread library path/name if available, else ''."""
+    _load_libudfread()
+    if _LIBUDFREAD_CACHE and _LIBUDFREAD_CACHE[0] and len(_LIBUDFREAD_CACHE) >= 3:
+        return _LIBUDFREAD_CACHE[2]
+    return ""
+
+
+def reset_libudfread_cache() -> None:
+    """Clear the cached libudfread lookup so env/library changes can be re-evaluated."""
+    global _LIBUDFREAD_CACHE
+    _LIBUDFREAD_CACHE = None
 
 
 def _decode_mutf8(raw: bytes | None) -> str:
@@ -908,61 +928,131 @@ def mount_iso_macos(iso_path: str | Path) -> MountedDirFS:
     return MountedDirFS(mount_dir, volume_name=Path(abs_iso).stem, cleanup=_detach)
 
 
+@dataclass(frozen=True, slots=True)
+class IsoBackendProvider:
+    """Registered ISO filesystem reader backend with UDF/ISO9660 priority ordering."""
+
+    name: str
+    udf_priority: int
+    iso9660_priority: int
+    is_available: Callable[[], bool]
+    opener: Callable[[Path], IsoFileSystem]
+    require_bdmv_on_udf: bool = False
+
+
+_ISO_BACKENDS: dict[str, IsoBackendProvider] = {}
+
+
+def register_iso_backend(provider: IsoBackendProvider) -> None:
+    """Register or replace an ISO filesystem reader backend."""
+    _ISO_BACKENDS[provider.name] = provider
+
+
+def unregister_iso_backend(name: str) -> bool:
+    """Remove a registered ISO backend by name, returning True if it existed."""
+    return _ISO_BACKENDS.pop(name, None) is not None
+
+
+def list_iso_backends() -> list[dict[str, Any]]:
+    """Return registered ISO backends with current availability ordered by UDF priority."""
+    ordered = sorted(
+        _ISO_BACKENDS.values(),
+        key=lambda b: (b.udf_priority, b.name),
+    )
+    out: list[dict[str, Any]] = []
+    for backend in ordered:
+        try:
+            avail = bool(backend.is_available())
+        except Exception:
+            avail = False
+        out.append(
+            {
+                "name": backend.name,
+                "available": avail,
+                "udf_priority": backend.udf_priority,
+                "iso9660_priority": backend.iso9660_priority,
+            }
+        )
+    return out
+
+
+def _register_builtin_iso_backends() -> None:
+    register_iso_backend(
+        IsoBackendProvider(
+            name="libudfread",
+            udf_priority=10,
+            iso9660_priority=20,
+            is_available=lambda: is_libudfread_available(),
+            opener=lambda p: LibUdfReadFS(p),
+        )
+    )
+    register_iso_backend(
+        IsoBackendProvider(
+            name="windows_mount",
+            udf_priority=20,
+            iso9660_priority=30,
+            is_available=lambda: sys.platform.startswith("win"),
+            opener=lambda p: mount_iso_windows(p),
+        )
+    )
+    register_iso_backend(
+        IsoBackendProvider(
+            name="macos_mount",
+            udf_priority=20,
+            iso9660_priority=30,
+            is_available=lambda: sys.platform == "darwin",
+            opener=lambda p: mount_iso_macos(p),
+        )
+    )
+    register_iso_backend(
+        IsoBackendProvider(
+            name="iso9660",
+            udf_priority=30,
+            iso9660_priority=10,
+            is_available=lambda: True,
+            opener=lambda p: Iso9660FS(p),
+            require_bdmv_on_udf=True,
+        )
+    )
+
+
+_register_builtin_iso_backends()
+
+
 def open_iso_fs(iso_path: str | Path) -> IsoFileSystem:
-    """Open an ISO image using the best available backend (libudfread, OS mount, ISO9660)."""
+    """Open an ISO image using registered backends ordered by format priority."""
     target = Path(iso_path)
     if not target.is_file():
         raise FileNotFoundError(f"文件不存在: {iso_path}")
 
     is_udf = has_udf_signature(target)
-    if is_udf:
-        if is_libudfread_available():
+    ordered = sorted(
+        _ISO_BACKENDS.values(),
+        key=lambda b: (b.udf_priority if is_udf else b.iso9660_priority, b.name),
+    )
+    for backend in ordered:
+        try:
+            if not backend.is_available():
+                continue
+            fs = backend.opener(target)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            continue
+        if is_udf and backend.require_bdmv_on_udf:
             try:
-                return LibUdfReadFS(target)
-            except (OSError, RuntimeError):
-                pass
-        if sys.platform.startswith("win"):
-            try:
-                return mount_iso_windows(target)
-            except (OSError, RuntimeError, subprocess.SubprocessError):
-                pass
-        elif sys.platform == "darwin":
-            try:
-                return mount_iso_macos(target)
-            except (OSError, RuntimeError, subprocess.SubprocessError):
-                pass
-        try:
-            iso_fs = Iso9660FS(target)
-            if iso_fs.resolve_path(("BDMV",)) is not None:
-                return iso_fs
-            iso_fs.close()
-        except (OSError, ValueError):
-            pass
-        if not is_libudfread_available() and not sys.platform.startswith(("win", "darwin")):
-            raise RuntimeError("缺少 ISO 读取支持")
-        raise RuntimeError("无法读取该 ISO 镜像")
+                if fs.resolve_path(("BDMV",)) is not None:
+                    return fs
+                fs.close()
+            except (OSError, RuntimeError, ValueError):
+                try:
+                    fs.close()
+                except Exception:
+                    pass
+                continue
+        else:
+            return fs
 
-    try:
-        return Iso9660FS(target)
-    except (OSError, ValueError):
-        pass
-
-    if is_libudfread_available():
-        try:
-            return LibUdfReadFS(target)
-        except (OSError, RuntimeError):
-            pass
-    if sys.platform.startswith("win"):
-        try:
-            return mount_iso_windows(target)
-        except (OSError, RuntimeError, subprocess.SubprocessError):
-            pass
-    elif sys.platform == "darwin":
-        try:
-            return mount_iso_macos(target)
-        except (OSError, RuntimeError, subprocess.SubprocessError):
-            pass
-
+    if is_udf and not is_libudfread_available() and not sys.platform.startswith(("win", "darwin")):
+        raise RuntimeError("缺少 ISO 读取支持")
     raise RuntimeError("无法读取该 ISO 镜像")
 
 

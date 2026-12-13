@@ -1,0 +1,16 @@
+# Single source of truth for runtime, container, and CI dependency specs.
+# Update versions here and keep Dockerfile ARG defaults / workflows in sync.
+
+[python]
+min_version = "3.12"
+base_image = "python:3.12-slim"
+ci_versions = ["3.12", "3.13"]
+release_version = "3.12"
+
+[container]
+mkvtoolnix_pkg = "mkvtoolnix"
+libudfread_pkg = "libudfread0"
+tini_pkg = "tini"
+gosu_pkg = "gosu"
+ca_certificates_pkg = "ca-certificates"
+extra_apt_packages = ""

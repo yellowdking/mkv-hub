@@ -1560,6 +1560,8 @@ class AppService:
             "mkvmerge_path": status.mkvmerge_path,
             "ffmpeg_available": status.ffmpeg_available,
             "ffmpeg_path": status.ffmpeg_path,
+            "udfread_available": bool(getattr(status, "udfread_available", False)),
+            "makemkvcon_available": bool(getattr(status, "makemkvcon_available", False)),
             "desktop_open_supported": is_desktop_open_supported(),
             "status_text": "就绪" if status.mkvmerge_available else "缺少 mkvmerge",
         }

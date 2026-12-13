@@ -21,6 +21,7 @@ from mkv_hub.mux_core.core import MuxCore
 from mkv_hub.mux_core.makemkv import (
     BUILTIN_ENCRYPTED_MAKEMKV_KEY,
     MAKEMKV_BETA_KEY_URL,
+    bootstrap_makemkv_config,
     classify_makemkv_key,
     encrypt_passcode_secret,
     ensure_makemkv_defaults,
@@ -37,6 +38,12 @@ from mkv_hub.mux_core.makemkv import (
     validate_direct_makemkv_key,
 )
 from mkv_hub.mux_core.queue import MuxQueueManager
+from mkv_hub.toolchain import (
+    MkvmergeCapabilities,
+    collect_dependency_report,
+    parse_semver_tuple,
+    resolve_mkvmerge_capabilities,
+)
 
 __all__ = [
     "BDInfoTrack",
@@ -46,11 +53,14 @@ __all__ = [
     "FakeMuxBackend",
     "MAKEMKV_BETA_KEY_URL",
     "MkvmergeBackend",
+    "MkvmergeCapabilities",
     "MuxCore",
     "MuxQueueManager",
     "ParsedBDInfo",
+    "bootstrap_makemkv_config",
     "build_mkvmerge_command",
     "classify_makemkv_key",
+    "collect_dependency_report",
     "default_input_dir",
     "default_output_dir",
     "detect_tools",
@@ -65,8 +75,10 @@ __all__ = [
     "normalize_audio_codec_label",
     "parse_bdinfo",
     "parse_mkvmerge_progress",
+    "parse_semver_tuple",
     "read_makemkv_key",
     "refresh_makemkv_beta_key",
+    "resolve_mkvmerge_capabilities",
     "resolve_makemkv_key_input",
     "set_makemkv_key",
     "unlock_builtin_makemkv_key",

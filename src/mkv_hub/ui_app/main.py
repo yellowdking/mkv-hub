@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import threading
 import time
 import webbrowser
 from typing import Sequence
 
+from mkv_hub.toolchain import collect_dependency_report
 from mkv_hub.ui_app.desktop import launch_desktop
 from mkv_hub.ui_app.server import DialogHandlers, create_http_server
 from mkv_hub.ui_app.state import AppService
@@ -51,12 +53,22 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="网页模式下不自动打开浏览器",
     )
+    parser.add_argument(
+        "--check-deps",
+        action="store_true",
+        help="输出外部运行依赖检测结果并退出",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.check_deps:
+        report = collect_dependency_report()
+        print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
+        return 0 if report["mkvmerge"]["available"] else 1
 
     host = str(args.host).strip() or "127.0.0.1"
     service = AppService(use_mock=bool(args.mock))

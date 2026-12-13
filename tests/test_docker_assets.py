@@ -16,10 +16,23 @@ def _read_text(rel_path: str) -> str:
 
 class DockerAssetsTest(unittest.TestCase):
     def test_dockerfile_contains_required_instructions(self) -> None:
+        manifest = tomllib.loads(_read_text("dependencies.toml"))
+        py_cfg = manifest["python"]
+        ct_cfg = manifest["container"]
+
         text = _read_text("Dockerfile")
-        self.assertIn("FROM python:3.12-slim", text)
-        for pkg in ("mkvtoolnix", "libudfread0", "tini", "gosu", "ca-certificates"):
-            self.assertIn(pkg, text)
+        self.assertIn(f'ARG PYTHON_IMAGE={py_cfg["base_image"]}', text)
+        self.assertIn("FROM ${PYTHON_IMAGE}", text)
+        for arg_name, default_val in (
+            ("MKVTOOLNIX_PKG", ct_cfg["mkvtoolnix_pkg"]),
+            ("LIBUDFREAD_PKG", ct_cfg["libudfread_pkg"]),
+            ("TINI_PKG", ct_cfg["tini_pkg"]),
+            ("GOSU_PKG", ct_cfg["gosu_pkg"]),
+            ("CA_CERTIFICATES_PKG", ct_cfg["ca_certificates_pkg"]),
+            ("EXTRA_APT_PACKAGES", ct_cfg["extra_apt_packages"]),
+        ):
+            self.assertIn(f"ARG {arg_name}={default_val!r}".replace("'", ""), text)
+            self.assertIn(f"${{{arg_name}}}", text)
         self.assertIn("--no-install-recommends", text)
         self.assertIn("/var/lib/apt/lists/*", text)
         self.assertIn("pyproject.toml", text)
@@ -61,19 +74,7 @@ class DockerAssetsTest(unittest.TestCase):
         self.assertTrue(text.startswith("#!/bin/sh\n"))
         self.assertIn("mkdir -p /config /media /output", text)
         for token in (
-            "/config/nocore.mmcp.xml",
-            "+sel:all,-sel:core",
-            "/config/settings.conf",
-            'app_DataDir="/config/data"',
-            'app_DefaultSelectionString="+sel:all,-sel:core"',
-            'app_DestinationDir="/output"',
-            'app_DestinationType="2"',
-            'app_UpdateEnable="0"',
-            "/config/.MakeMKV",
-            "MAKEMKV_KEY",
-            "resolve_makemkv_key_input",
-            "set_makemkv_key",
-            "app_Key",
+            "python3 -m mkv_hub.mux_core.makemkv --bootstrap /config",
             "PUID",
             "PGID",
             'chown -R "${PUID}:${PGID}" /config',
@@ -81,6 +82,24 @@ class DockerAssetsTest(unittest.TestCase):
             'exec "$@"',
         ):
             self.assertIn(token, text)
+
+        makemkv_text = _read_text("src/mkv_hub/mux_core/makemkv.py")
+        for token in (
+            "nocore.mmcp.xml",
+            "+sel:all,-sel:core",
+            "settings.conf",
+            'app_DataDir="/config/data"',
+            'app_DefaultSelectionString="+sel:all,-sel:core"',
+            'app_DestinationDir="/output"',
+            'app_DestinationType="2"',
+            'app_UpdateEnable="0"',
+            ".MakeMKV",
+            "MAKEMKV_KEY",
+            "resolve_makemkv_key_input",
+            "set_makemkv_key",
+            "app_Key",
+        ):
+            self.assertIn(token, makemkv_text)
 
     def test_dockerignore_excludes_non_runtime_paths(self) -> None:
         lines = {
@@ -188,22 +207,33 @@ class DockerAssetsTest(unittest.TestCase):
             "::error title=Docker smoke failure::",
         ):
             self.assertIn(token, text)
+        self.assertIn('"--check-deps"', text)
+        self.assertRegex(text, r"actions/checkout@v\d+")
+        self.assertRegex(text, r"actions/setup-python@v\d+")
         self.assertNotIn("active_preset_id", text)
 
     def test_docker_publish_workflow_configuration(self) -> None:
         text = _read_text(".github/workflows/docker-publish.yml")
         self.assertNotIn("\t", text)
         self.assertIn("workflow_dispatch:", text)
+        self.assertIn("python_image:", text)
+        self.assertIn("mkvtoolnix_pkg:", text)
+        self.assertIn("libudfread_pkg:", text)
+        self.assertIn("extra_apt_packages:", text)
+        self.assertIn("build-args:", text)
         self.assertIn("paths-ignore:", text)
         self.assertIn('"**/*.md"', text)
         self.assertIn('"v*"', text)
         self.assertIn("contents: read", text)
         self.assertIn("packages: write", text)
-        self.assertIn("actions/checkout@v4", text)
-        self.assertIn("docker/setup-qemu-action@v3", text)
-        self.assertIn("docker/setup-buildx-action@v3", text)
-        self.assertIn("docker/login-action@v3", text)
-        self.assertIn("docker/build-push-action@v6", text)
+        for action_name in (
+            "actions/checkout",
+            "docker/setup-qemu-action",
+            "docker/setup-buildx-action",
+            "docker/login-action",
+            "docker/build-push-action",
+        ):
+            self.assertRegex(text, rf"{re.escape(action_name)}@v\d+")
         self.assertIn(
             "secrets.DOCKERHUB_USERNAME || vars.DOCKERHUB_USERNAME || "
             "secrets.DOCKER_HUB_USERNAME || vars.DOCKER_HUB_USERNAME || "
@@ -256,6 +286,13 @@ class DockerAssetsTest(unittest.TestCase):
             self.assertIn(token, text)
         for forbidden in ("简日", "简英", "繁日", "繁英", "过滤兼容音轨"):
             self.assertNotIn(forbidden, text)
+
+    def test_dependabot_configuration(self) -> None:
+        text = _read_text(".github/dependabot.yml")
+        self.assertNotIn("\t", text)
+        for eco in ("github-actions", "docker", "pip"):
+            self.assertIn(f'package-ecosystem: "{eco}"', text)
+        self.assertIn('interval: "monthly"', text)
 
 
 if __name__ == "__main__":

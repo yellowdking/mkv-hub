@@ -1,12 +1,21 @@
-FROM python:3.12-slim
+ARG PYTHON_IMAGE=python:3.12-slim
+FROM ${PYTHON_IMAGE}
+
+ARG MKVTOOLNIX_PKG=mkvtoolnix
+ARG LIBUDFREAD_PKG=libudfread0
+ARG TINI_PKG=tini
+ARG GOSU_PKG=gosu
+ARG CA_CERTIFICATES_PKG=ca-certificates
+ARG EXTRA_APT_PACKAGES=""
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        mkvtoolnix \
-        libudfread0 \
-        tini \
-        gosu \
-        ca-certificates \
+        ${MKVTOOLNIX_PKG} \
+        ${LIBUDFREAD_PKG} \
+        ${TINI_PKG} \
+        ${GOSU_PKG} \
+        ${CA_CERTIFICATES_PKG} \
+        ${EXTRA_APT_PACKAGES} \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
